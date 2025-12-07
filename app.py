@@ -1,3 +1,4 @@
+# app.py
 import os
 import json
 import uuid
@@ -7,14 +8,13 @@ import logging
 import asyncio
 from datetime import datetime
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Dict, Optional
 
 import yt_dlp
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect, Query, HTTPException
 from fastapi.responses import HTMLResponse, JSONResponse, FileResponse, Response
 from fastapi.middleware.cors import CORSMiddleware
 from contextlib import asynccontextmanager
-from fastapi.responses import FileResponse
 
 # ----------------------------
 # Logging & App setup
@@ -29,7 +29,6 @@ async def lifespan(app: FastAPI):
     yield
     # Shutdown would go here
 
-# Create app WITH lifespan
 app = FastAPI(title="Synq Music Player", lifespan=lifespan)
 app.add_middleware(
     CORSMiddleware,
@@ -44,7 +43,6 @@ app.add_middleware(
 # ----------------------------
 @app.get("/ads.txt")
 async def serve_ads():
-    # Use FileResponse to serve the ads.txt file
     return FileResponse("ads.txt", media_type="text/plain")
 
 # ----------------------------
@@ -61,21 +59,16 @@ YDL_OPTS = {
     'no_warnings': True,
     'default_search': 'auto',
     'source_address': '0.0.0.0',
-    # Use these options for better audio stability
     'extract_flat': False,
     'nocheckcertificate': True,
-    'ignoreerrors': True,  # Changed to True to continue on errors
+    'ignoreerrors': True,
     'logtostderr': False,
     'prefer_ffmpeg': True,
     'geo_bypass': True,
     'geo_bypass_country': 'US',
-    # Audio format options for better compatibility
-    'postprocessors': [{
-        'key': 'FFmpegExtractAudio',
-        'preferredcodec': 'mp3',
-        'preferredquality': '192',
-    }],
+    # Do not force postprocessors in streaming endpoints (we only extract URLs)
 }
+
 # ----------------------------
 # Utilities
 # ----------------------------
@@ -99,7 +92,7 @@ def load_songs():
     except FileNotFoundError:
         logger.warning(f"Manifest file {MANIFEST_FILE} not found")
         return []
-    except Exception as e:
+    except Exception:
         logger.exception("Failed to load songs manifest")
         return []
 
@@ -110,7 +103,6 @@ async def send_compressed(ws: WebSocket, data: dict):
         compressed = zlib.compress(payload)
         await ws.send_bytes(compressed)
     except Exception:
-        # best-effort, swallow errors (caller may prune socket)
         logger.debug("send_compressed failed", exc_info=True)
 
 def validate_username(name: str) -> bool:
@@ -124,11 +116,10 @@ def validate_message(msg: str) -> bool:
     return len(msg) <= 500
 
 # ----------------------------
-# Routes
+# Routes (continued)
 # ----------------------------
 @app.get("/favicon.ico", include_in_schema=False)
 async def favicon():
-    # return 204 so browser stops requesting or showing errors
     return Response(status_code=204)
 
 @app.get("/", response_class=HTMLResponse)
@@ -158,11 +149,12 @@ async def get_jam_playlist(jam_id: str):
 
 @app.get("/load-audio")
 async def load_audio(path: str):
+    # If an absolute URL is provided, return it for client to use.
     if path.startswith(("http://", "https://")):
         return JSONResponse({"url": path})
     
-    # Prevent directory traversal
-    if ".." in path or path.startswith("/"):
+    # Prevent directory traversal: disallow .. or absolute paths
+    if ".." in path or path.startswith("/") or path.startswith("~"):
         raise HTTPException(status_code=400, detail="Invalid path")
     
     p = Path(path)
@@ -218,115 +210,122 @@ async def youtube_search(query: str = Query(..., min_length=1)):
                     "source": "youtube"
                 })
             return JSONResponse({"results": results})
-    except Exception as e:
-        logger.error(f"YouTube search error: {e}")
+    except Exception:
+        logger.exception("YouTube search error")
         return JSONResponse({"error": "Search failed"}, status_code=500)
+
+# ----------------------------
+# YouTube streaming endpoint (robust)
+# ----------------------------
+def _pick_best_audio_url(info: dict) -> Optional[str]:
+    """
+    Given yt_dlp extracted info, attempt to find a stable audio-only URL.
+    Preference order:
+      1. info.get('url') (may be direct media URL attached by extractors)
+      2. info.get('requested_formats') (like dash manifest)
+      3. info.get('formats') filtered for audio-only formats (vcodec == 'none')
+      4. any format with acodec != 'none'
+    Returns the URL string or None.
+    """
+    # 1) direct url on info
+    if info.get('url'):
+        return info['url']
+
+    # 2) requested_formats
+    if info.get('requested_formats') and isinstance(info['requested_formats'], list):
+        audio_candidates = [f for f in info['requested_formats'] if f.get('acodec') != 'none']
+        if audio_candidates:
+            # prefer highest abr
+            audio_candidates.sort(key=lambda f: f.get('abr') or f.get('bitrate') or 0, reverse=True)
+            return audio_candidates[0].get('url')
+
+    # 3) formats list
+    if info.get('formats') and isinstance(info['formats'], list):
+        # prefer audio-only formats (no video codec)
+        audio_only = [f for f in info['formats'] if f.get('acodec') != 'none' and (f.get('vcodec') in (None, '', 'none'))]
+        if audio_only:
+            audio_only.sort(key=lambda f: f.get('abr') or f.get('tbr') or 0, reverse=True)
+            return audio_only[0].get('url')
+        # fallback: any format with audio
+        audio_with_video = [f for f in info['formats'] if f.get('acodec') != 'none']
+        if audio_with_video:
+            audio_with_video.sort(key=lambda f: f.get('abr') or f.get('tbr') or 0, reverse=True)
+            return audio_with_video[0].get('url')
+
+    return None
 
 @app.get("/youtube/stream/{video_id}")
 async def youtube_stream(video_id: str):
-    """Get audio-only streaming URL for YouTube video"""
-    try:
-        # Use different format selection for better stability
-        ydl_opts_alt = {
+    """Get audio-only streaming URL for YouTube video."""
+    # Sanity check for video_id
+    if not video_id or len(video_id.strip()) == 0:
+        raise HTTPException(status_code=400, detail="Missing video id")
+
+    tried_opts = []
+    # Try an ordered list of yt-dlp options to increase chance of success across hosts
+    attempts = [
+        {
             'format': 'bestaudio[ext=m4a]/bestaudio/best',
             'noplaylist': True,
             'quiet': True,
             'no_warnings': True,
             'source_address': '0.0.0.0',
             'nocheckcertificate': True,
-            'ignoreerrors': True,  # Changed to True to continue on errors
+            'ignoreerrors': True,
             'logtostderr': False,
             'prefer_ffmpeg': True,
             'geo_bypass': True,
             'geo_bypass_country': 'US',
             'extract_flat': False,
-        }
-        
-        with yt_dlp.YoutubeDL(ydl_opts_alt) as ydl:
-            info = ydl.extract_info(
-                f"https://www.youtube.com/watch?v={video_id}", 
-                download=False
-            )
-            
-            if not info:
-                raise HTTPException(status_code=404, detail="Video not found")
-            
-            # Get the best audio URL - try multiple approaches
-            audio_url = None
-            
-            # First try: Direct URL from info
-            if 'url' in info:
-                audio_url = info['url']
-            
-            # Second try: Find the best audio format
-            if not audio_url and 'formats' in info:
-                # Prefer m4a format for better stability
-                audio_formats = [f for f in info['formats'] 
-                               if f.get('acodec') != 'none' and f.get('vcodec') == 'none']
-                
-                # Sort by quality/bitrate
-                audio_formats.sort(key=lambda x: x.get('abr', 0) or 0, reverse=True)
-                
-                if audio_formats:
-                    audio_url = audio_formats[0]['url']
-            
-            # Third try: Fallback to any format with audio
-            if not audio_url and 'formats' in info:
-                audio_formats = [f for f in info['formats'] if f.get('acodec') != 'none']
-                if audio_formats:
-                    audio_formats.sort(key=lambda x: x.get('abr', 0) or 0, reverse=True)
-                    audio_url = audio_formats[0]['url']
-            
-            if not audio_url:
-                raise HTTPException(status_code=404, detail="No audio stream found")
-            
-            # Add cache busting parameter to URL to prevent stale connections
-            if '?' in audio_url:
-                audio_url += f'&_={int(time.time())}'
-            else:
-                audio_url += f'?_={int(time.time())}'
-            
-            return JSONResponse({
-                "url": audio_url,
-                "title": info.get('title', 'Unknown Title'),
-                "duration": info.get('duration', 0),
-                "thumbnail": info.get('thumbnail'),
-                "artist": info.get('uploader', 'Unknown Artist'),
-                "source": "youtube"
-            })
-            
-    except Exception as e:
-        logger.error(f"YouTube audio stream error: {e}")
-        # Try one more time with different options
+        },
+        YDL_OPTS,  # fallback to the generic options defined above
+    ]
+
+    for ydl_opts in attempts:
+        tried_opts.append(ydl_opts)
         try:
-            with yt_dlp.YoutubeDL(YDL_OPTS) as ydl:
-                info = ydl.extract_info(
-                    f"https://www.youtube.com/watch?v={video_id}", 
-                    download=False
-                )
-                
-                if info and 'url' in info:
-                    audio_url = info['url']
-                    if '?' in audio_url:
-                        audio_url += f'&_={int(time.time())}'
-                    else:
-                        audio_url += f'?_={int(time.time())}'
-                        
-                    return JSONResponse({
-                        "url": audio_url,
-                        "title": info.get('title', 'Unknown Title'),
-                        "duration": info.get('duration', 0),
-                        "thumbnail": info.get('thumbnail'),
-                        "artist": info.get('uploader', 'Unknown Artist'),
-                        "source": "youtube"
-                    })
-        except Exception as retry_error:
-            logger.error(f"YouTube audio stream retry also failed: {retry_error}")
-        
-        raise HTTPException(status_code=500, detail="Failed to get audio stream")
+            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                # extract_info sometimes raises; catch and try next options
+                info = ydl.extract_info(f"https://www.youtube.com/watch?v={video_id}", download=False)
+                if not info:
+                    continue
+
+                audio_url = _pick_best_audio_url(info)
+                if not audio_url:
+                    # sometimes yt-dlp stores final urls in 'url' of formats/first format
+                    # as a last-ditch, try the first format entry
+                    if info.get('formats'):
+                        f0 = info['formats'][0]
+                        audio_url = f0.get('url')
+
+                if not audio_url:
+                    continue
+
+                # Append simple cache-busting parameter
+                audio_url = audio_url + (('&' in audio_url or '?' in audio_url) and f'&_={int(time.time())}' or f'?_={int(time.time())}')
+
+                return JSONResponse({
+                    "url": audio_url,
+                    "title": info.get('title', 'Unknown Title'),
+                    "duration": info.get('duration', 0),
+                    "thumbnail": info.get('thumbnail'),
+                    "artist": info.get('uploader', 'Unknown Artist'),
+                    "source": "youtube"
+                })
+        except yt_dlp.utils.DownloadError:
+            logger.exception("yt_dlp DownloadError while fetching info; will retry with next options.")
+            continue
+        except Exception:
+            logger.exception("Unexpected error while extracting YouTube info; trying fallback options.")
+            continue
+
+    # If we get here, all attempts failed
+    logger.error("All yt-dlp attempts failed for video_id=%s", video_id)
+    raise HTTPException(status_code=500, detail="Failed to get audio stream from YouTube (yt-dlp failed)")
 
 # ----------------------------
-# WebSocket: Jam endpoint (fixed)
+# WebSocket & Jam endpoints
+# (kept largely intact from your original file)
 # ----------------------------
 @app.websocket("/ws/simple-test")
 async def simple_test(websocket: WebSocket):
@@ -381,10 +380,8 @@ async def websocket_jam_endpoint(websocket: WebSocket, jam_id: str):
             "you_are_host": is_host
         })
 
-        # broadcast participants
         await broadcast_participants_update(jam_id)
 
-        # Main receive loop
         while True:
             try:
                 text = await asyncio.wait_for(websocket.receive_text(), timeout=30)
@@ -409,7 +406,7 @@ async def websocket_jam_endpoint(websocket: WebSocket, jam_id: str):
 
             typ = data.get("type")
 
-            # --- Synchronize playlist and song for all clients ---
+            # --- handle messages (kept as in your original logic) ---
             if typ == "player_state_update":
                 nowt = time.time()
                 if nowt - jam.get("last_update_time", 0) < 0.05:
@@ -425,10 +422,9 @@ async def websocket_jam_endpoint(websocket: WebSocket, jam_id: str):
                     "is_playing": jam["is_playing"],
                     "position": jam["position"],
                     "volume": jam.get("volume", 1.0)
-                })  # <--- Remove exclude_ws
+                })
 
             elif typ == "song_change":
-                # Allow guests to change song
                 jam["current_song"] = data.get("song")
                 jam["is_playing"] = True
                 jam["position"] = 0.0
@@ -437,11 +433,10 @@ async def websocket_jam_endpoint(websocket: WebSocket, jam_id: str):
                     "song": jam["current_song"],
                     "is_playing": True,
                     "position": 0.0
-                })  # <--- Remove exclude_ws
+                })
 
             elif typ == "playlist_update":
                 jam["playlist"] = data.get("playlist", jam.get("playlist", []))
-                # If no current song and playlist is not empty, auto-load the first song
                 if not jam.get("current_song") and jam["playlist"]:
                     jam["current_song"] = jam["playlist"][0]
                     jam["is_playing"] = False
@@ -451,24 +446,21 @@ async def websocket_jam_endpoint(websocket: WebSocket, jam_id: str):
                         "song": jam["current_song"],
                         "is_playing": False,
                         "position": 0.0
-                    })  # <--- Remove exclude_ws
-                await broadcast_to_all(jam_id, {"type": "playlist_update", "playlist": jam["playlist"]})  # <--- Remove exclude_ws
+                    })
+                await broadcast_to_all(jam_id, {"type": "playlist_update", "playlist": jam["playlist"]})
 
             elif typ == "seek":
                 jam["position"] = float(data.get("position", jam.get("position", 0.0)))
-                await broadcast_to_all(jam_id, {"type": "seek", "position": jam["position"]})  # <--- Remove exclude_ws
+                await broadcast_to_all(jam_id, {"type": "seek", "position": jam["position"]})
 
             elif typ == "song_ended":
-                # Remove finished song and add a new one if in rotation mode
                 if jam.get("playlist"):
                     current = jam.get("current_song")
                     next_index = 0
                     try:
                         idx = next((i for i, s in enumerate(jam["playlist"]) if s.get("id") == (current or {}).get("id")), -1)
                         if idx != -1:
-                            # Remove the finished song
                             jam["playlist"].pop(idx)
-                            # Add a new random song from hosted songs if available
                             all_songs = load_songs()
                             used_ids = {s["id"] for s in jam["playlist"]}
                             available = [s for s in all_songs if s["id"] not in used_ids]
@@ -503,7 +495,6 @@ async def websocket_jam_endpoint(websocket: WebSocket, jam_id: str):
                         })
 
             elif typ == "sync_request":
-                # A client is asking for the current state
                 await send_compressed(websocket, {
                     "type": "sync",
                     "song": jam.get("current_song"),
@@ -520,34 +511,29 @@ async def websocket_jam_endpoint(websocket: WebSocket, jam_id: str):
                         "message": msg,
                         "timestamp": datetime.now().strftime("%H:%M")
                     })
-            
-            # This is sent by the host upon reconnecting to sync the session
+
             elif is_host and typ == "host_init":
                 jam["current_song"] = data.get("song")
                 jam["playlist"] = data.get("playlist", jam.get("playlist", []))
                 jam["is_playing"] = data.get("is_playing", False)
                 jam["position"] = float(data.get("position", 0.0))
                 jam["volume"] = float(data.get("volume", jam.get("volume", 1.0)))
-                # After host re-initializes, inform everyone of the state
                 await broadcast_to_all(jam_id, {
                     "type": "initial_sync",
-                     "current_song": jam.get("current_song"),
+                    "current_song": jam.get("current_song"),
                     "playlist": jam.get("playlist", []),
                     "is_playing": jam.get("is_playing", False),
                     "position": jam.get("position", 0.0),
                     "volume": jam.get("volume", 1.0),
                     "host": {"name": jam.get("host", {}).get("name")},
                     "guests": [{"name": g["name"], "join_time": g["join_time"]} for g in jam.get("guests", [])],
-                }, exclude_ws=websocket)
-
+                }, )
 
     except WebSocketDisconnect:
         logger.info(f"WebSocket disconnected: {username} (host={is_host})")
-        # cleanup
         if jam_id in active_jams:
             jam_local = active_jams[jam_id]
             if is_host:
-                # Host left, end the session for everyone
                 logger.info(f"Host {username} left jam {jam_id}. Terminating session.")
                 await broadcast_to_all(jam_id, {"type": "jam_ended", "reason": f"Host {jam_local.get('host', {}).get('name', 'Host')} left the session"})
                 for g in jam_local.get("guests", []):
@@ -555,7 +541,6 @@ async def websocket_jam_endpoint(websocket: WebSocket, jam_id: str):
                     except Exception: pass
                 active_jams.pop(jam_id, None)
             else:
-                # Guest left, update participant list for others
                 jam_local["guests"] = [g for g in jam_local.get("guests", []) if g["ws"] != websocket]
                 await broadcast_participants_update(jam_id)
     except Exception:
@@ -572,8 +557,6 @@ async def broadcast_to_all(jam_id: str, message: dict, exclude_ws: Optional[WebS
     if jam_id not in active_jams:
         return
     jam = active_jams[jam_id]
-    
-    # Send to host if they exist and are not excluded
     host_ws = jam.get("host", {}).get("ws")
     if host_ws and host_ws != exclude_ws:
         try:
@@ -581,7 +564,6 @@ async def broadcast_to_all(jam_id: str, message: dict, exclude_ws: Optional[WebS
         except Exception:
             logger.debug(f"Failed to send to host of jam {jam_id}")
 
-    # Send to guests, tracking who is still connected
     alive_guests = []
     for guest in jam.get("guests", []):
         guest_ws = guest.get("ws")
@@ -590,11 +572,10 @@ async def broadcast_to_all(jam_id: str, message: dict, exclude_ws: Optional[WebS
                 await send_compressed(guest_ws, message)
                 alive_guests.append(guest)
             except Exception:
-                # Drop guest on failure
                 logger.debug(f"Dropping disconnected guest from jam {jam_id}")
                 continue
         else:
-             alive_guests.append(guest) # Keep the excluded guest in the list
+            alive_guests.append(guest)
     jam["guests"] = alive_guests
 
 async def broadcast_participants_update(jam_id: str):
@@ -630,7 +611,6 @@ async def cleanup_inactive_sessions():
         nowt = time.time()
         to_delete = []
         for jam_id, jam in list(active_jams.items()):
-            # A jam is inactive if the last heartbeat is older than 5 minutes
             if nowt - jam.get("last_heartbeat", 0) > 300:
                 to_delete.append(jam_id)
         
@@ -638,21 +618,16 @@ async def cleanup_inactive_sessions():
             logger.info(f"Cleaning inactive jam {j}")
             jam_to_clean = active_jams.get(j)
             if jam_to_clean:
-                # Notify and close all connections before deleting
                 await broadcast_to_all(j, {"type": "jam_ended", "reason": "Session timed out due to inactivity"})
-                
-                # Close host WebSocket
                 host_ws = jam_to_clean.get("host", {}).get("ws")
                 if host_ws:
                     try: await host_ws.close(code=1000, reason="Session timeout")
                     except Exception: pass
-                
-                # Close guest WebSockets
                 for g in jam_to_clean.get("guests", []):
                     try: await g["ws"].close(code=1000, reason="Session timeout")
                     except Exception: pass
-
             active_jams.pop(j, None)
+
 
 # ----------------------------
 # Frontend HTML (updated with synchronization fixes)
@@ -2081,6 +2056,7 @@ if __name__ == "__main__":
     # This is the correct way to run uvicorn programmatically
 
     uvicorn.run("app:app",port=port, reload=True)
+
 
 
 
