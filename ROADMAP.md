@@ -41,7 +41,7 @@ This document outlines what changed recently and what is planned next.
 
 | Limitation | Workaround |
 |------------|------------|
-| YouTube URLs expire after a few hours | App re-fetches via `/youtube/stream/{video_id}` |
+| YouTube playback | Browser YouTube IFrame API (no server stream) |
 | Sessions lost on server restart | Re-create jam and re-share link |
 | Host leaving ends the session | Host should stay connected or re-host |
 | No video — audio only | By design for lightweight listening |

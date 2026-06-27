@@ -19,15 +19,17 @@
 - **Everyone controls** — all jam participants can play, pause, seek, and queue
 - **Low-bandwidth sync** — lightweight WebSocket updates every 2.5s (not every second)
 - **Real-time sync** — play, pause, seek, and track changes stay aligned across devices
-- **Host control** — only the host can change playback; guests listen along
-- **Shared playlist** — build a queue together (host adds songs)
+- **Shared playlist** — build a queue together
 - **Jam rooms** — create a session, share a link, listen with friends
 - **Live chat** — simple in-room messaging
 - **Lightweight** — single Python file, no database, no build step
 
 ## Quick start (Mac / Linux)
 
-### 1. Get the code (branch is `main`, not `dev`)
+> **Use branch `main`** (or `cursor/youtube-only-lightweight-42c9` — same code after sync).  
+> There is **no `dev` branch**. After pull, check http://localhost:8000/version shows **3.1.0**.
+
+### 1. Get the latest code
 
 ```bash
 git clone https://github.com/mani1028/jam-sync.git
