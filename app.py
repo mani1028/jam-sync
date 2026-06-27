@@ -50,8 +50,8 @@ async def serve_ads():
 # ----------------------------
 # Config / State
 # ----------------------------
-APP_VERSION = "3.2.2"
-SYNC_THROTTLE_SEC = 2.5  # low-bandwidth sync interval (clients use 5s on slow networks)
+APP_VERSION = "3.2.3"
+SYNC_THROTTLE_SEC = 1.0  # position sync interval; play/pause always immediate
 active_jams: Dict[str, Dict] = {}  # in-memory jam sessions
 _api_cache: Dict[str, tuple] = {}  # key -> (expires_at, payload)
 CACHE_TTL_SEC = 600
@@ -585,11 +585,14 @@ async def websocket_jam_endpoint(websocket: WebSocket, jam_id: str):
             # --- collaborative control: everyone can drive playback ---
             if typ == "player_state_update":
                 nowt = time.time()
-                if nowt - jam.get("last_update_time", 0) < SYNC_THROTTLE_SEC:
+                new_playing = data.get("is_playing", jam["is_playing"])
+                new_position = float(data.get("position", jam["position"] or 0.0))
+                state_changed = new_playing != jam.get("is_playing")
+                if not state_changed and nowt - jam.get("last_update_time", 0) < SYNC_THROTTLE_SEC:
                     continue
                 jam["last_update_time"] = nowt
-                jam["is_playing"] = data.get("is_playing", jam["is_playing"])
-                jam["position"] = float(data.get("position", jam["position"] or 0.0))
+                jam["is_playing"] = new_playing
+                jam["position"] = new_position
                 if "volume" in data:
                     jam["volume"] = float(data.get("volume", jam.get("volume", 1.0)))
                 await broadcast_to_all(jam_id, {
@@ -597,6 +600,7 @@ async def websocket_jam_endpoint(websocket: WebSocket, jam_id: str):
                     "is_playing": jam["is_playing"],
                     "position": jam["position"],
                     "actor": actor,
+                    "sent_at": nowt,
                 }, exclude_ws=websocket)
 
             elif typ == "song_change":
@@ -677,11 +681,13 @@ async def websocket_jam_endpoint(websocket: WebSocket, jam_id: str):
                     }, exclude_ws=websocket)
 
             elif typ == "sync_request":
+                nowt = time.time()
                 await send_compressed(websocket, {
                     "type": "sync",
                     "song": jam.get("current_song"),
                     "is_playing": jam.get("is_playing", False),
                     "position": jam.get("position", 0.0),
+                    "sent_at": nowt,
                 })
 
             elif typ in ("host_init", "room_init"):
@@ -838,11 +844,12 @@ frontend_html = """
         * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
         body {
             font-family: 'Inter', sans-serif;
-            background: linear-gradient(180deg, var(--bg) 0%, var(--bg2) 45%, #0a1f38 100%);
+            background: var(--bg);
             color: var(--text);
             margin: 0;
             min-height: 100dvh;
             overflow-x: hidden;
+            -webkit-font-smoothing: antialiased;
         }
         .app-shell {
             max-width: 480px;
@@ -851,6 +858,7 @@ frontend_html = """
             display: flex;
             flex-direction: column;
             padding-bottom: calc(var(--nav-h) + env(safe-area-inset-bottom));
+            isolation: isolate;
         }
         .app-header {
             position: sticky;
@@ -861,17 +869,14 @@ frontend_html = """
             align-items: center;
             justify-content: space-between;
             padding: 0 1rem;
-            background: rgba(7, 21, 37, 0.94);
-            backdrop-filter: blur(12px);
+            background: var(--bg);
             border-bottom: 1px solid var(--border);
         }
         .app-header h1 {
             font-size: 1.125rem;
             font-weight: 700;
             margin: 0;
-            background: linear-gradient(90deg, #60a5fa, #38bdf8);
-            -webkit-background-clip: text;
-            -webkit-text-fill-color: transparent;
+            color: #60a5fa;
         }
         .sync-pill {
             display: flex;
@@ -890,10 +895,10 @@ frontend_html = """
             border-radius: 50%;
             background: #6b7280;
         }
-        .sync-dot.live { background: var(--success); box-shadow: 0 0 8px var(--success); }
-        .app-main { flex: 1; padding: 0.75rem; }
-        .tab-panel { display: none; }
-        .tab-panel.active { display: block; }
+        .sync-dot.live { background: var(--success); }
+        .app-main { flex: 1; padding: 0.75rem; contain: layout style; }
+        .tab-panel { display: none; content-visibility: hidden; }
+        .tab-panel.active { display: block; content-visibility: visible; }
         .section-title {
             font-size: 1rem;
             font-weight: 600;
@@ -930,7 +935,6 @@ frontend_html = """
             border: 1px solid var(--border);
             border-radius: 1rem;
             padding: 0.85rem;
-            box-shadow: 0 8px 24px rgba(37, 99, 235, 0.12);
         }
         .player-queue-section .section-title {
             margin-bottom: 0.65rem;
@@ -956,14 +960,12 @@ frontend_html = """
         .player-card.compact-player .album-wrap {
             max-width: 150px;
             margin-bottom: 0.65rem;
-            box-shadow: 0 16px 32px rgba(37, 99, 235, 0.25);
         }
         .player-card {
             background: var(--card);
             border: 1px solid var(--border);
             border-radius: 1rem;
             padding: 1rem;
-            box-shadow: 0 8px 24px rgba(37, 99, 235, 0.1);
         }
         .album-wrap {
             width: 100%;
@@ -1057,8 +1059,7 @@ frontend_html = """
         .playlist-item:active { border-color: var(--accent2); }
         .playlist-item.current-song {
             border-color: var(--accent2);
-            background: linear-gradient(90deg, #1e3a8a, #1e40af);
-            box-shadow: 0 4px 14px rgba(56, 189, 248, 0.2);
+            background: #1e3a8a;
         }
         .queue-index {
             width: 1.5rem;
@@ -1112,8 +1113,7 @@ frontend_html = """
             max-width: 480px;
             height: var(--nav-h);
             padding-bottom: env(safe-area-inset-bottom);
-            background: rgba(12, 35, 64, 0.97);
-            backdrop-filter: blur(12px);
+            background: var(--card);
             border-top: 1px solid var(--border);
             display: grid;
             grid-template-columns: repeat(4, 1fr);
@@ -1136,9 +1136,9 @@ frontend_html = """
         .nav-btn.active { color: #60a5fa; }
         #youtube-player-wrap { position: absolute; width: 1px; height: 1px; overflow: hidden; opacity: 0; }
         #toast-container { position: fixed; bottom: calc(var(--nav-h) + 1rem); left: 50%; transform: translateX(-50%); width: calc(100% - 2rem); max-width: 440px; z-index: 60; }
-        .toast { background: #0f2d52; color: white; padding: 0.75rem 1rem; border-radius: 0.75rem; margin-top: 0.5rem; font-size: 0.8rem; box-shadow: 0 10px 30px rgba(37,99,235,0.25); border: 1px solid var(--border); }
+        .toast { background: var(--card); color: white; padding: 0.75rem 1rem; border-radius: 0.75rem; margin-top: 0.5rem; font-size: 0.8rem; border: 1px solid var(--border); }
         .modal-overlay {
-            position: fixed; inset: 0; background: rgba(0,0,0,0.7);
+            position: fixed; inset: 0; background: rgba(7, 21, 37, 0.88);
             display: flex; align-items: flex-end; justify-content: center;
             z-index: 70; padding: 0;
         }
@@ -1151,18 +1151,28 @@ frontend_html = """
             padding: 1rem;
             display: flex; flex-direction: column;
         }
-        .skeleton {
-            background: linear-gradient(90deg, #153a66 25%, #1e4d82 50%, #153a66 75%);
-            background-size: 200% 100%;
-            animation: shimmer 1.2s infinite;
-            border-radius: 0.75rem;
-            height: 120px;
+        .loader-overlay {
+            position: fixed; inset: 0; background: rgba(7, 21, 37, 0.85);
+            display: flex; align-items: center; justify-content: center; z-index: 50;
         }
-        @keyframes shimmer { 0% { background-position: 200% 0; } 100% { background-position: -200% 0; } }
+        .loader-card {
+            background: var(--card); border: 1px solid var(--border); border-radius: 0.75rem;
+            padding: 1rem 1.25rem; text-align: center; color: var(--text); font-size: 0.85rem;
+        }
+        .skeleton {
+            background: var(--card2);
+            border-radius: 0.75rem;
+            animation: pulse-skeleton 1.4s ease-in-out infinite;
+        }
+        @keyframes pulse-skeleton { 0%, 100% { opacity: 0.55; } 50% { opacity: 1; } }
         .reconnecting { animation: pulse 2s infinite; }
         @keyframes pulse { 0%,100% { opacity: 1; } 50% { opacity: 0.5; } }
         .empty-state { text-align: center; color: var(--muted); padding: 2rem 1rem; font-size: 0.875rem; }
         .network-slow .sync-pill { border-color: #38bdf8; color: #bfdbfe; }
+        @media (prefers-reduced-motion: reduce) {
+            .skeleton, .reconnecting, .fa-spin { animation: none !important; }
+            .playlist-item { transition: none; }
+        }
     </style>
     <script src="https://www.youtube.com/iframe_api"></script>
     <script>
@@ -1177,7 +1187,7 @@ frontend_html = """
 <body>
 <div class="app-shell">
     <header class="app-header">
-        <h1>JamSync <span id="app-version" style="font-size:0.65rem;color:#60a5fa;font-weight:400">v3.2.2</span></h1>
+        <h1>JamSync <span id="app-version" style="font-size:0.65rem;color:#60a5fa;font-weight:400">v3.2.3</span></h1>
         <div class="sync-pill">
             <span id="sync-dot" class="sync-dot"></span>
             <span id="sync-status-text">Offline</span>
@@ -1404,7 +1414,8 @@ frontend_html = """
         let consecutivePlayFailures = 0;
         let lastLoadedVideoId = null;
         const failedVideoIds = new Set();
-        const SEEK_SYNC_THRESHOLD = 4.0;
+        const SEEK_SYNC_THRESHOLD = 2.5;
+        const SEEK_SYNC_THRESHOLD_PLAYING = 1.8;
         const MAX_AUTO_SKIP_FAILURES = 4;
 
         const CLIENT_FALLBACK_TELUGU = [
@@ -1421,7 +1432,7 @@ frontend_html = """
         }
 
         function getSyncIntervalMs() {
-            return isSlowConnection() ? 5000 : 2500;
+            return isSlowConnection() ? 2000 : 1000;
         }
 
         function getFetchTimeoutMs() {
@@ -1472,7 +1483,7 @@ frontend_html = """
             return getVideoIdFromSong(a) === getVideoIdFromSong(b);
         }
 
-        function applyPlaybackState(is_playing, position) {
+        function applyPlaybackState(is_playing, position, sent_at) {
             if (is_playing && !isPlaying) {
                 audioPlayer.play().catch(() => {});
                 playPauseIcon.classList.remove('fa-play');
@@ -1484,8 +1495,10 @@ frontend_html = """
                 playPauseIcon.classList.add('fa-play');
                 isPlaying = false;
             }
-            const targetPos = position || 0;
-            if (Math.abs((audioPlayer.currentTime || 0) - targetPos) > SEEK_SYNC_THRESHOLD) {
+            const targetPos = adjustedSyncPosition(position, is_playing, sent_at);
+            const cur = audioPlayer.currentTime || 0;
+            const threshold = (is_playing && isPlaying) ? SEEK_SYNC_THRESHOLD_PLAYING : SEEK_SYNC_THRESHOLD;
+            if (Math.abs(cur - targetPos) > threshold) {
                 audioPlayer.currentTime = targetPos;
             }
         }
@@ -1495,7 +1508,25 @@ frontend_html = """
         }
 
         function endRemoteSync() {
-            setTimeout(() => { applyingRemoteSync = false; }, 800);
+            setTimeout(() => { applyingRemoteSync = false; }, 400);
+        }
+
+        function adjustedSyncPosition(position, is_playing, sent_at) {
+            const base = position || 0;
+            if (!is_playing || !sent_at) return base;
+            const elapsed = (Date.now() / 1000) - sent_at;
+            return base + Math.max(0, Math.min(elapsed, 2.5));
+        }
+
+        function broadcastPlaybackState() {
+            if (applyingRemoteSync) return;
+            if (jamId && jamSocket && jamSocket.readyState === WebSocket.OPEN) {
+                jamSocket.send(JSON.stringify({
+                    type: "player_state_update",
+                    is_playing: isPlaying,
+                    position: audioPlayer.currentTime
+                }));
+            }
         }
 
         function applyLowBandwidthMode() {
@@ -1782,16 +1813,19 @@ frontend_html = """
             updateSyncStatus(!!(jamSocket && jamSocket.readyState === WebSocket.OPEN));
         }
 
-        function updateNowPlayingUI(song) {
+        function updateNowPlayingUI(song, scrollQueue) {
             audioPlayer.currentSong = song;
             trackTitle.textContent = song.title;
             artistName.textContent = song.artist || 'YouTube';
-            albumArt.src = song.thumbnail || thumbUrl(song.video_id);
+            const thumb = song.thumbnail || thumbUrl(song.video_id);
+            if (albumArt.src !== thumb) albumArt.src = thumb;
             document.querySelectorAll('.playlist-item').forEach(item => item.classList.remove('current-song'));
             const currentPlaylistItem = document.querySelector(`[data-song-id="${song.id}"]`);
             if (currentPlaylistItem) {
                 currentPlaylistItem.classList.add('current-song');
-                currentPlaylistItem.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+                if (scrollQueue) {
+                    currentPlaylistItem.scrollIntoView({ block: 'nearest', behavior: 'auto' });
+                }
             }
         }
 
@@ -1865,14 +1899,7 @@ frontend_html = """
             playPauseIcon.classList.remove('fa-pause');
             playPauseIcon.classList.add('fa-play');
             isPlaying = false;
-            
-            if (jamId && jamSocket && jamSocket.readyState === WebSocket.OPEN) {
-                jamSocket.send(JSON.stringify({
-                    type: "player_state_update",
-                    is_playing: false,
-                    position: audioPlayer.currentTime
-                }));
-            }
+            broadcastPlaybackState();
         }
 
         function togglePlayPause() {
@@ -1885,19 +1912,16 @@ frontend_html = """
                 playPauseIcon.classList.remove('fa-play');
                 playPauseIcon.classList.add('fa-pause');
                 isPlaying = true;
-                
-                if (jamId && jamSocket && jamSocket.readyState === WebSocket.OPEN) {
-                    jamSocket.send(JSON.stringify({
-                        type: "player_state_update",
-                        is_playing: true,
-                        position: audioPlayer.currentTime
-                    }));
-                }
+                broadcastPlaybackState();
             }
         }
 
+        let lastProgressPaint = 0;
         function updateProgressBar() {
-            if (isSeeking) return; // Don't update UI if user is dragging the slider
+            if (isSeeking || applyingRemoteSync) return;
+            const now = Date.now();
+            if (now - lastProgressPaint < 400) return;
+            lastProgressPaint = now;
             const dur = audioPlayer.duration || 0;
             const cur = audioPlayer.currentTime || 0;
             progressBar.value = dur ? (cur / dur) * 100 : 0;
@@ -2188,14 +2212,8 @@ frontend_html = """
         
         // This function sends frequent player state updates to the server.
         function sendPlayerStateUpdate() {
-            if (applyingRemoteSync) return;
-            if (jamId && jamSocket && jamSocket.readyState === WebSocket.OPEN && isPlaying) {
-                jamSocket.send(JSON.stringify({
-                    type: "player_state_update",
-                    is_playing: isPlaying,
-                    position: audioPlayer.currentTime
-                }));
-            }
+            if (!isPlaying) return;
+            broadcastPlaybackState();
         }
 
         function handleSyncMessage(data) {
@@ -2204,13 +2222,13 @@ frontend_html = """
                 if (data.song) {
                     if (songsMatch(audioPlayer.currentSong, data.song)) {
                         updateNowPlayingUI(buildYouTubeSong(data.song, getVideoIdFromSong(data.song)));
-                        applyPlaybackState(data.is_playing, data.position);
+                        applyPlaybackState(data.is_playing, data.position, data.sent_at);
                         return;
                     }
                     handleSongChange(data);
                     return;
                 }
-                applyPlaybackState(data.is_playing, data.position);
+                applyPlaybackState(data.is_playing, data.position, data.sent_at);
                 if (typeof data.volume !== 'undefined' && Math.abs(audioPlayer.volume - data.volume) > 0.05) {
                     audioPlayer.volume = data.volume;
                     volumeBar.value = Math.round(audioPlayer.volume * 100);
@@ -2233,7 +2251,7 @@ frontend_html = """
                 beginRemoteSync();
                 try {
                     updateNowPlayingUI(buildYouTubeSong(data.song, incomingVid));
-                    applyPlaybackState(shouldPlay, targetPos);
+                    applyPlaybackState(shouldPlay, targetPos, data.sent_at);
                     renderPlaylist();
                 } finally {
                     endRemoteSync();
@@ -2265,7 +2283,7 @@ frontend_html = """
                 try {
                     if (songsMatch(audioPlayer.currentSong, data.current_song)) {
                         updateNowPlayingUI(buildYouTubeSong(data.current_song, getVideoIdFromSong(data.current_song)));
-                        applyPlaybackState(data.is_playing, data.position);
+                        applyPlaybackState(data.is_playing, data.position, data.sent_at);
                     } else {
                         handleSongChange({
                             song: data.current_song,
@@ -2600,11 +2618,12 @@ frontend_html = """
                 if (!loader) {
                     loader = document.createElement('div');
                     loader.id = 'youtube-loader';
-                    loader.innerHTML = '<div class="fixed top-0 left-0 w-full h-full bg-black bg-opacity-50 flex items-center justify-center z-50"><div class="bg-white p-4 rounded-lg"><i class="fas fa-spinner fa-spin text-2xl text-indigo-600"></i><p class="mt-2">Loading audio...</p></div></div>';
+                    loader.className = 'loader-overlay';
+                    loader.innerHTML = '<div class="loader-card"><i class="fas fa-spinner fa-spin" style="color:#60a5fa"></i><p style="margin:0.5rem 0 0">Loading audio…</p></div>';
                     document.body.appendChild(loader);
                 }
-            } else {
-                if (loader) loader.remove();
+            } else if (loader) {
+                loader.remove();
             }
         }
 
@@ -2711,6 +2730,7 @@ frontend_html = """
             audioPlayer.currentTime = seekTime;
             if (jamId && jamSocket && jamSocket.readyState === WebSocket.OPEN) {
                 jamSocket.send(JSON.stringify({ type: 'seek', position: seekTime }));
+                broadcastPlaybackState();
             }
         });
 

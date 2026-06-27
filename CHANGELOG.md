@@ -1,5 +1,12 @@
 # Changelog
 
+## 2026-06-27 — v3.2.3 (sync latency + UI stability)
+
+- Faster jam sync: 1s updates, play/pause immediate, latency-adjusted position
+- Remove backdrop-filter/gradient effects that caused WebGL flicker on mobile
+- Fix broken loading overlay (was using missing Tailwind classes)
+- Lighter skeleton animation; throttle progress bar repaints
+
 ## 2026-06-27 — v3.2.2 (playback errors)
 
 - Filter label/VEVO uploads that block in-app embedding; prefer lyric videos
