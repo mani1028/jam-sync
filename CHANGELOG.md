@@ -1,5 +1,12 @@
 # Changelog
 
+## 2026-06-27 — v3.2.1 (sync fix)
+
+- Stop echoing sync/song_change back to sender (fixes song restarting from 0)
+- Same song: seek only, no full YouTube reload
+- Wider seek threshold (4s) to reduce jitter on slow networks
+- Guests no longer double-sync on join; reconnect sync only when needed
+
 ## 2026-06-27 — v3.2.0 (low internet + audio)
 
 - Cached trending list (localStorage + server fallback playlist)

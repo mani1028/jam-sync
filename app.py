@@ -50,7 +50,7 @@ async def serve_ads():
 # ----------------------------
 # Config / State
 # ----------------------------
-APP_VERSION = "3.2.0"
+APP_VERSION = "3.2.1"
 SYNC_THROTTLE_SEC = 2.5  # low-bandwidth sync interval (clients use 5s on slow networks)
 active_jams: Dict[str, Dict] = {}  # in-memory jam sessions
 _api_cache: Dict[str, tuple] = {}  # key -> (expires_at, payload)
@@ -572,19 +572,19 @@ async def websocket_jam_endpoint(websocket: WebSocket, jam_id: str):
                     "is_playing": jam["is_playing"],
                     "position": jam["position"],
                     "actor": actor,
-                })
+                }, exclude_ws=websocket)
 
             elif typ == "song_change":
                 jam["current_song"] = data.get("song")
-                jam["is_playing"] = True
-                jam["position"] = 0.0
+                jam["is_playing"] = data.get("is_playing", True)
+                jam["position"] = float(data.get("position", 0.0))
                 await broadcast_to_all(jam_id, {
                     "type": "song_change",
                     "song": jam["current_song"],
-                    "is_playing": True,
-                    "position": 0.0,
+                    "is_playing": jam["is_playing"],
+                    "position": jam["position"],
                     "actor": actor,
-                })
+                }, exclude_ws=websocket)
 
             elif typ == "playlist_update":
                 jam["playlist"] = data.get("playlist", jam.get("playlist", []))
@@ -596,13 +596,14 @@ async def websocket_jam_endpoint(websocket: WebSocket, jam_id: str):
                         "type": "song_change",
                         "song": jam["current_song"],
                         "is_playing": False,
-                        "position": 0.0
-                    })
-                await broadcast_to_all(jam_id, {"type": "playlist_update", "playlist": jam["playlist"], "actor": actor})
+                        "position": 0.0,
+                        "actor": actor,
+                    }, exclude_ws=websocket)
+                await broadcast_to_all(jam_id, {"type": "playlist_update", "playlist": jam["playlist"], "actor": actor}, exclude_ws=websocket)
 
             elif typ == "seek":
                 jam["position"] = float(data.get("position", jam.get("position", 0.0)))
-                await broadcast_to_all(jam_id, {"type": "seek", "position": jam["position"], "actor": actor})
+                await broadcast_to_all(jam_id, {"type": "seek", "position": jam["position"], "actor": actor}, exclude_ws=websocket)
 
             elif typ == "song_ended":
                 if jam.get("playlist"):
@@ -624,8 +625,9 @@ async def websocket_jam_endpoint(websocket: WebSocket, jam_id: str):
                             "type": "song_change",
                             "song": jam["current_song"],
                             "is_playing": True,
-                            "position": 0.0
-                        })
+                            "position": 0.0,
+                            "actor": actor,
+                        }, exclude_ws=websocket)
                     else:
                         jam["current_song"] = None
                         jam["is_playing"] = False
@@ -634,8 +636,9 @@ async def websocket_jam_endpoint(websocket: WebSocket, jam_id: str):
                             "type": "song_change",
                             "song": None,
                             "is_playing": False,
-                            "position": 0.0
-                        })
+                            "position": 0.0,
+                            "actor": actor,
+                        }, exclude_ws=websocket)
                 else:
                     jam["current_song"] = None
                     jam["is_playing"] = False
@@ -644,8 +647,9 @@ async def websocket_jam_endpoint(websocket: WebSocket, jam_id: str):
                         "type": "song_change",
                         "song": None,
                         "is_playing": False,
-                        "position": 0.0
-                    })
+                        "position": 0.0,
+                        "actor": actor,
+                    }, exclude_ws=websocket)
 
             elif typ == "sync_request":
                 await send_compressed(websocket, {
@@ -1148,7 +1152,7 @@ frontend_html = """
 <body>
 <div class="app-shell">
     <header class="app-header">
-        <h1>JamSync <span id="app-version" style="font-size:0.65rem;color:#60a5fa;font-weight:400">v3.2</span></h1>
+        <h1>JamSync <span id="app-version" style="font-size:0.65rem;color:#60a5fa;font-weight:400">v3.2.1</span></h1>
         <div class="sync-pill">
             <span id="sync-dot" class="sync-dot"></span>
             <span id="sync-status-text">Offline</span>
@@ -1368,8 +1372,11 @@ frontend_html = """
         let pendingPlayback = null;
         let progressTimer = null;
         let userLanguage = (navigator.language || 'en').split('-')[0];
+        let applyingRemoteSync = false;
+        let wsHasConnectedBefore = false;
         let bufferRetryTimer = null;
         let playRetryCount = 0;
+        const SEEK_SYNC_THRESHOLD = 4.0;
 
         const CLIENT_FALLBACK_TELUGU = [
             { id: 'wUOYgnxvIlo', video_id: 'wUOYgnxvIlo', title: 'Tovayo', artist: 'Tracy Melon' },
@@ -1433,6 +1440,37 @@ frontend_html = """
                 }
             }
             throw lastErr;
+        }
+
+        function songsMatch(a, b) {
+            if (!a || !b) return false;
+            return getVideoIdFromSong(a) === getVideoIdFromSong(b);
+        }
+
+        function applyPlaybackState(is_playing, position) {
+            if (is_playing && !isPlaying) {
+                audioPlayer.play().catch(() => {});
+                playPauseIcon.classList.remove('fa-play');
+                playPauseIcon.classList.add('fa-pause');
+                isPlaying = true;
+            } else if (!is_playing && isPlaying) {
+                audioPlayer.pause();
+                playPauseIcon.classList.remove('fa-pause');
+                playPauseIcon.classList.add('fa-play');
+                isPlaying = false;
+            }
+            const targetPos = position || 0;
+            if (Math.abs((audioPlayer.currentTime || 0) - targetPos) > SEEK_SYNC_THRESHOLD) {
+                audioPlayer.currentTime = targetPos;
+            }
+        }
+
+        function beginRemoteSync() {
+            applyingRemoteSync = true;
+        }
+
+        function endRemoteSync() {
+            setTimeout(() => { applyingRemoteSync = false; }, 800);
         }
 
         function applyLowBandwidthMode() {
@@ -1728,7 +1766,12 @@ frontend_html = """
                 currentSongIndex = playlistIndex !== -1 ? playlistIndex : currentSongIndex;
 
                 if (jamId && jamSocket && jamSocket.readyState === WebSocket.OPEN) {
-                    jamSocket.send(JSON.stringify({ type: "song_change", song: slimSong(normalized) }));
+                    jamSocket.send(JSON.stringify({
+                        type: "song_change",
+                        song: slimSong(normalized),
+                        is_playing: true,
+                        position: seekTime
+                    }));
                 }
                 switchTab('player');
             } catch (error) {
@@ -1911,6 +1954,7 @@ frontend_html = """
             isHost = false;
             jamId = null;
             reconnectAttempts = 0;
+            wsHasConnectedBefore = false;
             isRotationMode = false;
             updateSyncStatus(false);
         }
@@ -1949,15 +1993,17 @@ frontend_html = """
                 if (isHost) {
                     jamSocket.send(JSON.stringify({
                         type: "room_init",
-                        song: audioPlayer.currentSong,
-                        playlist: currentPlaylist,
+                        song: slimSong(audioPlayer.currentSong),
+                        playlist: currentPlaylist.map(slimSong),
                         is_playing: isPlaying,
                         position: audioPlayer.currentTime,
                         volume: audioPlayer.volume
                     }));
-                } else {
+                } else if (wsHasConnectedBefore) {
+                    // Reconnect only — initial state comes from initial_sync on first connect
                     jamSocket.send(JSON.stringify({ type: 'sync_request' }));
                 }
+                wsHasConnectedBefore = true;
                 updateControlPermissions();
 
                 jamToggle.textContent = 'Leave Jam';
@@ -1998,36 +2044,43 @@ frontend_html = """
                         break;
                         
                     case 'sync':
-                        handleSyncMessage(data);
+                        if (!data.actor || data.actor !== username) {
+                            handleSyncMessage(data);
+                        }
                         break;
-                        
+
                     case 'song_change':
+                        if (data.actor && data.actor === username) break;
                         handleSongChange(data);
                         break;
-                        
+
                     case 'playlist_update':
+                        if (data.actor && data.actor === username) break;
                         currentPlaylist = data.playlist || [];
                         renderPlaylist();
                         break;
-                        
+
                     case 'initial_sync':
                         isHost = !!data.you_are_host;
                         handleInitialSync(data);
                         updateParticipantsDisplay(data.host, data.guests);
                         updateControlPermissions();
                         break;
-                        
+
                     case 'participants_update':
                         updateParticipantsDisplay(data.host, data.guests);
                         break;
-                        
+
                     case 'chat_message':
                         addChatMessage(data.sender, data.message, data.timestamp, data.is_host);
                         break;
-                        
+
                     case 'seek':
+                        if (data.actor && data.actor === username) break;
                         if (data.position !== undefined) {
+                            beginRemoteSync();
                             audioPlayer.currentTime = data.position;
+                            endRemoteSync();
                         }
                         break;
                         
@@ -2057,6 +2110,7 @@ frontend_html = """
         
         // This function sends frequent player state updates to the server.
         function sendPlayerStateUpdate() {
+            if (applyingRemoteSync) return;
             if (jamId && jamSocket && jamSocket.readyState === WebSocket.OPEN && isPlaying) {
                 jamSocket.send(JSON.stringify({
                     type: "player_state_update",
@@ -2067,34 +2121,24 @@ frontend_html = """
         }
 
         function handleSyncMessage(data) {
-            if (data.song && (!audioPlayer.currentSong || data.song.id !== audioPlayer.currentSong.id)) {
-                handleSongChange(data);
-                return;
-            }
-            
-            if (data.is_playing && audioPlayer.paused) {
-                audioPlayer.play().catch(err => {});
-                playPauseIcon.classList.remove('fa-play');
-                playPauseIcon.classList.add('fa-pause');
-                isPlaying = true;
-            } else if (!data.is_playing && !audioPlayer.paused) {
-                audioPlayer.pause();
-                playPauseIcon.classList.remove('fa-pause');
-                playPauseIcon.classList.add('fa-play');
-                isPlaying = false;
-            }
-            
-            // Only seek if the difference is significant, to avoid jitter
-            if (Math.abs((audioPlayer.currentTime || 0) - (data.position || 0)) > 2.0) {
-                audioPlayer.currentTime = data.position || 0;
-            }
-            
-            if (typeof data.volume !== 'undefined' && Math.abs(audioPlayer.volume - data.volume) > 0.05) {
-                audioPlayer.volume = data.volume;
-                volumeBar.value = Math.round(audioPlayer.volume * 100);
-            }
-            if (data.actor && data.actor !== username) {
-                showToast(data.actor + ' updated playback');
+            beginRemoteSync();
+            try {
+                if (data.song) {
+                    if (songsMatch(audioPlayer.currentSong, data.song)) {
+                        updateNowPlayingUI(buildYouTubeSong(data.song, getVideoIdFromSong(data.song)));
+                        applyPlaybackState(data.is_playing, data.position);
+                        return;
+                    }
+                    handleSongChange(data);
+                    return;
+                }
+                applyPlaybackState(data.is_playing, data.position);
+                if (typeof data.volume !== 'undefined' && Math.abs(audioPlayer.volume - data.volume) > 0.05) {
+                    audioPlayer.volume = data.volume;
+                    volumeBar.value = Math.round(audioPlayer.volume * 100);
+                }
+            } finally {
+                endRemoteSync();
             }
         }
 
@@ -2103,11 +2147,28 @@ frontend_html = """
                 resetPlayerUI();
                 return;
             }
+            const incomingVid = getVideoIdFromSong(data.song);
+            const targetPos = data.position || 0;
+            const shouldPlay = !!data.is_playing;
+
+            if (songsMatch(audioPlayer.currentSong, data.song)) {
+                beginRemoteSync();
+                try {
+                    updateNowPlayingUI(buildYouTubeSong(data.song, incomingVid));
+                    applyPlaybackState(shouldPlay, targetPos);
+                    renderPlaylist();
+                } finally {
+                    endRemoteSync();
+                }
+                return;
+            }
+
             try {
                 showLoadingIndicator(true);
-                loadYouTubeVideo(data.song, data.position || 0, !!data.is_playing);
-                isPlaying = !!data.is_playing;
-                playPauseIcon.className = `fas ${isPlaying ? 'fa-pause' : 'fa-play'} text-xl md:text-2xl`;
+                loadYouTubeVideo(data.song, targetPos, shouldPlay);
+                isPlaying = shouldPlay;
+                playPauseIcon.classList.remove('fa-play', 'fa-pause');
+                playPauseIcon.classList.add(shouldPlay ? 'fa-pause' : 'fa-play');
                 renderPlaylist();
             } catch (error) {
                 console.error("Failed to load synced song:", error);
@@ -2122,11 +2183,21 @@ frontend_html = """
                 renderPlaylist();
             }
             if (data.current_song) {
-                handleSongChange({
-                    song: data.current_song,
-                    is_playing: data.is_playing,
-                    position: data.position
-                });
+                beginRemoteSync();
+                try {
+                    if (songsMatch(audioPlayer.currentSong, data.current_song)) {
+                        updateNowPlayingUI(buildYouTubeSong(data.current_song, getVideoIdFromSong(data.current_song)));
+                        applyPlaybackState(data.is_playing, data.position);
+                    } else {
+                        handleSongChange({
+                            song: data.current_song,
+                            is_playing: data.is_playing,
+                            position: data.position
+                        });
+                    }
+                } finally {
+                    endRemoteSync();
+                }
             }
             if (typeof data.volume !== 'undefined') {
                 audioPlayer.volume = data.volume;
