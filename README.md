@@ -14,8 +14,10 @@
 
 ## Features
 
-- **Random Mix** — one-click playlist based on your browser language (Telugu, Hindi, English, etc.)
-- **YouTube playback** — reliable in-browser audio via YouTube IFrame API
+- **Trending on startup** — language-based trending grid, tap to play instantly
+- **Mobile-first UI** — bottom tabs, touch-friendly, works on phones
+- **Everyone controls** — all jam participants can play, pause, seek, and queue
+- **Low-bandwidth sync** — lightweight WebSocket updates every 2.5s (not every second)
 - **Real-time sync** — play, pause, seek, and track changes stay aligned across devices
 - **Host control** — only the host can change playback; guests listen along
 - **Shared playlist** — build a queue together (host adds songs)
@@ -99,7 +101,7 @@ gunicorn -k uvicorn.workers.UvicornWorker -w 2 -b 0.0.0.0:8000 app:app
 | `GET /` | Web UI |
 | `GET /create-jam?name=Host` | Create a jam room |
 | `GET /youtube/search?query=...` | Search YouTube |
-| `GET /youtube/discover?lang=te&limit=12` | Language-based random song discovery |
+| `GET /youtube/trending?lang=hi&limit=12` | Trending songs on startup |
 | `GET /youtube/meta/{video_id}` | Video metadata |
 | `GET /health` | Health check |
 | `WS /ws/jam/{jam_id}?username=...` | Real-time sync |

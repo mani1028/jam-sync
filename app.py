@@ -50,9 +50,7 @@ async def serve_ads():
 # Config / State
 # ----------------------------
 active_jams: Dict[str, Dict] = {}  # in-memory jam sessions
-HOST_ONLY_MESSAGE_TYPES = frozenset({
-    "player_state_update", "song_change", "playlist_update", "seek", "song_ended", "host_init"
-})
+SYNC_THROTTLE_SEC = 2.5  # low-bandwidth sync interval
 
 # Improved YouTube DL options for better audio stability
 def _node_runtime_path() -> Optional[str]:
@@ -89,6 +87,21 @@ LANGUAGE_DISCOVERY = {
     "ja": ("Japanese", ["jpop hits", "japanese songs"]),
     "ko": ("Korean", ["kpop hits", "korean songs"]),
     "ar": ("Arabic", ["arabic songs hits", "arabic music"]),
+}
+
+TRENDING_QUERIES = {
+    "te": ("Telugu Trending", ["telugu trending songs", "telugu viral songs", "tollywood trending"]),
+    "hi": ("Hindi Trending", ["hindi trending songs", "bollywood trending", "hindi viral songs"]),
+    "ta": ("Tamil Trending", ["tamil trending songs", "tamil viral hits"]),
+    "kn": ("Kannada Trending", ["kannada trending songs"]),
+    "ml": ("Malayalam Trending", ["malayalam trending songs"]),
+    "en": ("Global Trending", ["trending music", "top hits today", "viral songs"]),
+    "es": ("Spanish Trending", ["canciones tendencia", "musica viral"]),
+    "fr": ("French Trending", ["tendances musique française"]),
+    "de": ("German Trending", ["deutsche charts aktuell"]),
+    "ja": ("Japan Trending", ["japan trending music"]),
+    "ko": ("Korea Trending", ["kpop trending"]),
+    "ar": ("Arabic Trending", ["arabic trending songs"]),
 }
 
 SKIP_TITLE_KEYWORDS = ("mix", "mashup", "playlist", "jukebox", "non-stop", "nonstop", "evergreen", "back to back")
@@ -258,6 +271,44 @@ async def youtube_search(query: str = Query(..., min_length=1)):
         logger.exception("YouTube search error")
         return JSONResponse({"error": "Search failed"}, status_code=500)
 
+def collect_language_results(lang_map: dict, code: str, limit: int) -> tuple:
+    label, queries = lang_map[code]
+    random.shuffle(queries)
+    collected = []
+    seen = set()
+    for query in queries:
+        for entry in search_youtube_entries(query, count=20):
+            if entry["id"] in seen:
+                continue
+            seen.add(entry["id"])
+            collected.append(entry)
+            if len(collected) >= limit * 2:
+                break
+        if len(collected) >= limit * 2:
+            break
+    random.shuffle(collected)
+    return label, collected[:limit]
+
+@app.get("/youtube/trending")
+async def youtube_trending(
+    lang: str = Query("en", min_length=2, max_length=5),
+    limit: int = Query(12, ge=4, le=20),
+):
+    """Trending songs by language — shown on app startup."""
+    try:
+        code = normalize_language(lang)
+        if code not in TRENDING_QUERIES:
+            code = "en"
+        label, results = collect_language_results(TRENDING_QUERIES, code, limit)
+        return JSONResponse({
+            "language": code,
+            "language_label": label,
+            "results": results,
+        })
+    except Exception:
+        logger.exception("YouTube trending error")
+        return JSONResponse({"error": "Trending failed"}, status_code=500)
+
 @app.get("/youtube/discover")
 async def youtube_discover(
     lang: str = Query("en", min_length=2, max_length=5),
@@ -266,22 +317,7 @@ async def youtube_discover(
     """Discover songs for a language — used by Random Play."""
     try:
         code = normalize_language(lang)
-        label, queries = LANGUAGE_DISCOVERY[code]
-        random.shuffle(queries)
-        collected = []
-        seen = set()
-        for query in queries:
-            for entry in search_youtube_entries(query, count=20):
-                if entry["id"] in seen:
-                    continue
-                seen.add(entry["id"])
-                collected.append(entry)
-                if len(collected) >= limit * 2:
-                    break
-            if len(collected) >= limit * 2:
-                break
-        random.shuffle(collected)
-        results = collected[:limit]
+        label, results = collect_language_results(LANGUAGE_DISCOVERY, code, limit)
         return JSONResponse({
             "language": code,
             "language_label": label,
@@ -504,14 +540,12 @@ async def websocket_jam_endpoint(websocket: WebSocket, jam_id: str):
                         break
 
             typ = data.get("type")
+            actor = username
 
-            if typ in HOST_ONLY_MESSAGE_TYPES and not is_host:
-                continue
-
-            # --- handle messages ---
+            # --- collaborative control: everyone can drive playback ---
             if typ == "player_state_update":
                 nowt = time.time()
-                if nowt - jam.get("last_update_time", 0) < 0.05:
+                if nowt - jam.get("last_update_time", 0) < SYNC_THROTTLE_SEC:
                     continue
                 jam["last_update_time"] = nowt
                 jam["is_playing"] = data.get("is_playing", jam["is_playing"])
@@ -520,10 +554,9 @@ async def websocket_jam_endpoint(websocket: WebSocket, jam_id: str):
                     jam["volume"] = float(data.get("volume", jam.get("volume", 1.0)))
                 await broadcast_to_all(jam_id, {
                     "type": "sync",
-                    "song": jam.get("current_song"),
                     "is_playing": jam["is_playing"],
                     "position": jam["position"],
-                    "volume": jam.get("volume", 1.0)
+                    "actor": actor,
                 })
 
             elif typ == "song_change":
@@ -534,7 +567,8 @@ async def websocket_jam_endpoint(websocket: WebSocket, jam_id: str):
                     "type": "song_change",
                     "song": jam["current_song"],
                     "is_playing": True,
-                    "position": 0.0
+                    "position": 0.0,
+                    "actor": actor,
                 })
 
             elif typ == "playlist_update":
@@ -549,11 +583,11 @@ async def websocket_jam_endpoint(websocket: WebSocket, jam_id: str):
                         "is_playing": False,
                         "position": 0.0
                     })
-                await broadcast_to_all(jam_id, {"type": "playlist_update", "playlist": jam["playlist"]})
+                await broadcast_to_all(jam_id, {"type": "playlist_update", "playlist": jam["playlist"], "actor": actor})
 
             elif typ == "seek":
                 jam["position"] = float(data.get("position", jam.get("position", 0.0)))
-                await broadcast_to_all(jam_id, {"type": "seek", "position": jam["position"]})
+                await broadcast_to_all(jam_id, {"type": "seek", "position": jam["position"], "actor": actor})
 
             elif typ == "song_ended":
                 if jam.get("playlist"):
@@ -604,8 +638,14 @@ async def websocket_jam_endpoint(websocket: WebSocket, jam_id: str):
                     "song": jam.get("current_song"),
                     "is_playing": jam.get("is_playing", False),
                     "position": jam.get("position", 0.0),
-                    "volume": jam.get("volume", 1.0)
                 })
+
+            elif typ in ("host_init", "room_init"):
+                jam["current_song"] = data.get("song")
+                jam["playlist"] = data.get("playlist", jam.get("playlist", []))
+                jam["is_playing"] = data.get("is_playing", False)
+                jam["position"] = float(data.get("position", 0.0))
+                jam["volume"] = float(data.get("volume", jam.get("volume", 1.0)))
 
             elif typ == "chat_message":
                 msg = data.get("message", "")
@@ -615,23 +655,6 @@ async def websocket_jam_endpoint(websocket: WebSocket, jam_id: str):
                         "message": msg,
                         "timestamp": datetime.now().strftime("%H:%M")
                     })
-
-            elif is_host and typ == "host_init":
-                jam["current_song"] = data.get("song")
-                jam["playlist"] = data.get("playlist", jam.get("playlist", []))
-                jam["is_playing"] = data.get("is_playing", False)
-                jam["position"] = float(data.get("position", 0.0))
-                jam["volume"] = float(data.get("volume", jam.get("volume", 1.0)))
-                await broadcast_to_all(jam_id, {
-                    "type": "initial_sync",
-                    "current_song": jam.get("current_song"),
-                    "playlist": jam.get("playlist", []),
-                    "is_playing": jam.get("is_playing", False),
-                    "position": jam.get("position", 0.0),
-                    "volume": jam.get("volume", 1.0),
-                    "host": {"name": jam.get("host", {}).get("name")},
-                    "guests": [{"name": g["name"], "join_time": g["join_time"]} for g in jam.get("guests", [])],
-                }, )
 
     except WebSocketDisconnect:
         logger.info(f"WebSocket disconnected: {username} (host={is_host})")
@@ -751,345 +774,453 @@ frontend_html = """
     <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;600;700&display=swap" rel="stylesheet">
     <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.0.0-beta3/css/all.min.css">
     <style>
+        :root {
+            --bg: #0f1117;
+            --card: #1a1d27;
+            --card2: #222633;
+            --text: #f3f4f6;
+            --muted: #9ca3af;
+            --accent: #6366f1;
+            --accent2: #8b5cf6;
+            --success: #10b981;
+            --danger: #ef4444;
+            --nav-h: 64px;
+            --header-h: 56px;
+        }
+        * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
         body {
             font-family: 'Inter', sans-serif;
-            background-color: #f0f2f5;
-            display: flex;
-            justify-content: center;
-            align-items: center;
-            min-height: 100vh;
+            background: var(--bg);
+            color: var(--text);
             margin: 0;
-            padding: 20px;
-            box-sizing: border-box;
-            gap: 20px;
-            flex-wrap: wrap;
+            min-height: 100dvh;
+            overflow-x: hidden;
         }
-        audio {
-            display: none;
+        .app-shell {
+            max-width: 480px;
+            margin: 0 auto;
+            min-height: 100dvh;
+            display: flex;
+            flex-direction: column;
+            padding-bottom: calc(var(--nav-h) + env(safe-area-inset-bottom));
         }
+        .app-header {
+            position: sticky;
+            top: 0;
+            z-index: 40;
+            height: var(--header-h);
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            padding: 0 1rem;
+            background: rgba(15,17,23,0.92);
+            backdrop-filter: blur(12px);
+            border-bottom: 1px solid #2a2f3d;
+        }
+        .app-header h1 {
+            font-size: 1.125rem;
+            font-weight: 700;
+            margin: 0;
+            background: linear-gradient(90deg, #a5b4fc, #c4b5fd);
+            -webkit-background-clip: text;
+            -webkit-text-fill-color: transparent;
+        }
+        .sync-pill {
+            display: flex;
+            align-items: center;
+            gap: 0.35rem;
+            font-size: 0.7rem;
+            color: var(--muted);
+            background: var(--card);
+            padding: 0.25rem 0.6rem;
+            border-radius: 999px;
+        }
+        .sync-dot {
+            width: 8px;
+            height: 8px;
+            border-radius: 50%;
+            background: #6b7280;
+        }
+        .sync-dot.live { background: var(--success); box-shadow: 0 0 8px var(--success); }
+        .app-main { flex: 1; padding: 0.75rem; }
+        .tab-panel { display: none; }
+        .tab-panel.active { display: block; }
+        .section-title {
+            font-size: 1rem;
+            font-weight: 600;
+            margin: 0 0 0.75rem;
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+        }
+        .lang-badge {
+            font-size: 0.65rem;
+            background: #312e81;
+            color: #c7d2fe;
+            padding: 0.15rem 0.5rem;
+            border-radius: 999px;
+        }
+        .trending-grid {
+            display: grid;
+            grid-template-columns: 1fr 1fr;
+            gap: 0.65rem;
+        }
+        .trend-card {
+            background: var(--card);
+            border: 1px solid #2a2f3d;
+            border-radius: 0.75rem;
+            overflow: hidden;
+            cursor: pointer;
+            transition: transform 0.15s, border-color 0.15s;
+            touch-action: manipulation;
+        }
+        .trend-card:active { transform: scale(0.98); border-color: var(--accent); }
+        .trend-card img {
+            width: 100%;
+            aspect-ratio: 16/10;
+            object-fit: cover;
+            display: block;
+            background: #111;
+        }
+        .trend-card .info { padding: 0.5rem; }
+        .trend-card .title {
+            font-size: 0.75rem;
+            font-weight: 600;
+            line-height: 1.3;
+            display: -webkit-box;
+            -webkit-line-clamp: 2;
+            -webkit-box-orient: vertical;
+            overflow: hidden;
+        }
+        .trend-card .artist {
+            font-size: 0.65rem;
+            color: var(--muted);
+            margin-top: 0.2rem;
+            white-space: nowrap;
+            overflow: hidden;
+            text-overflow: ellipsis;
+        }
+        .player-card {
+            background: var(--card);
+            border: 1px solid #2a2f3d;
+            border-radius: 1rem;
+            padding: 1rem;
+        }
+        .album-wrap {
+            width: 100%;
+            max-width: 220px;
+            margin: 0 auto 1rem;
+            aspect-ratio: 1;
+            border-radius: 1rem;
+            overflow: hidden;
+            box-shadow: 0 20px 40px rgba(0,0,0,0.4);
+        }
+        .album-wrap img { width: 100%; height: 100%; object-fit: cover; }
+        .track-meta { text-align: center; margin-bottom: 1rem; }
+        .track-meta h3 { font-size: 1rem; font-weight: 700; margin: 0 0 0.25rem; }
+        .track-meta p { font-size: 0.8rem; color: var(--muted); margin: 0; }
         input[type="range"] {
             -webkit-appearance: none;
             appearance: none;
             width: 100%;
-            height: 8px;
-            background: #d1d5db;
+            height: 6px;
+            background: #374151;
+            border-radius: 999px;
             outline: none;
-            opacity: 0.7;
-            transition: opacity .2s;
-            border-radius: 5px;
-        }
-        input[type="range"]:hover {
-            opacity: 1;
         }
         input[type="range"]::-webkit-slider-thumb {
             -webkit-appearance: none;
-            appearance: none;
-            width: 20px;
-            height: 20px;
-            background: #4F46E5;
-            cursor: pointer;
+            width: 18px;
+            height: 18px;
+            background: var(--accent);
             border-radius: 50%;
-            box-shadow: 0 0 5px rgba(0, 0, 0, 0.2);
-            margin-top: -6px;
+            border: 2px solid white;
         }
         .progress-bar-container input[type="range"] {
-            background: linear-gradient(to right, #4F46E5 var(--progress, 0%), #d1d5db var(--progress, 0%));
+            background: linear-gradient(to right, var(--accent) var(--progress, 0%), #374151 var(--progress, 0%));
         }
-        .volume-bar-container input[type="range"] {
-            background: linear-gradient(to right, #4F46E5 var(--volume, 100%), #d1d5db var(--volume, 100%));
+        .controls-row {
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            gap: 1.25rem;
+            margin: 1rem 0;
         }
-        .playlist-item.current-song {
-            background-color: #e0e7ff;
-            color: #4F46E5;
+        .ctrl-btn {
+            background: none;
+            border: none;
+            color: var(--text);
+            font-size: 1.1rem;
+            padding: 0.75rem;
+            min-width: 44px;
+            min-height: 44px;
+            border-radius: 50%;
+            cursor: pointer;
+        }
+        .ctrl-btn.play {
+            background: linear-gradient(135deg, var(--accent), var(--accent2));
+            color: white;
+            font-size: 1.25rem;
+            width: 56px;
+            height: 56px;
+            box-shadow: 0 8px 24px rgba(99,102,241,0.4);
+        }
+        .ctrl-btn.active { color: var(--success); }
+        .action-btn {
+            width: 100%;
+            padding: 0.75rem;
+            border: none;
+            border-radius: 0.75rem;
+            font-size: 0.875rem;
             font-weight: 600;
-            box-shadow: 0 2px 5px rgba(0, 0, 0, 0.1);
+            cursor: pointer;
+            min-height: 44px;
+            touch-action: manipulation;
+        }
+        .btn-primary { background: linear-gradient(135deg, var(--accent), var(--accent2)); color: white; }
+        .btn-secondary { background: var(--card2); color: var(--text); border: 1px solid #2a2f3d; }
+        .btn-danger { background: #7f1d1d; color: #fecaca; }
+        .btn-row { display: flex; gap: 0.5rem; margin-top: 0.75rem; }
+        .btn-row .action-btn { flex: 1; }
+        .playlist-item {
+            display: flex;
+            align-items: center;
+            gap: 0.65rem;
+            padding: 0.65rem;
+            background: var(--card);
+            border: 1px solid #2a2f3d;
+            border-radius: 0.75rem;
+            margin-bottom: 0.5rem;
+            cursor: pointer;
+            touch-action: manipulation;
+        }
+        .playlist-item.current-song { border-color: var(--accent); background: #1e1b4b; }
+        .playlist-item img { width: 44px; height: 44px; border-radius: 0.5rem; object-fit: cover; }
+        .playlist-item .meta { flex: 1; min-width: 0; }
+        .playlist-item .meta p { margin: 0; font-size: 0.8rem; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+        .playlist-item .meta span { font-size: 0.7rem; color: var(--muted); }
+        .jam-card {
+            background: var(--card);
+            border: 1px solid #2a2f3d;
+            border-radius: 1rem;
+            padding: 1rem;
         }
         .participant-badge {
             display: inline-flex;
             align-items: center;
-            background-color: #e0e7ff;
-            color: #4f46e5;
-            padding: 0.25rem 0.5rem;
-            border-radius: 9999px;
-            font-size: 0.75rem;
-            margin-right: 0.25rem;
-            margin-bottom: 0.25rem;
+            background: #1e1b4b;
+            color: #c7d2fe;
+            padding: 0.2rem 0.5rem;
+            border-radius: 999px;
+            font-size: 0.7rem;
+            margin: 0.15rem;
         }
-        .host-badge {
-            background-color: #d1fae5;
-            color: #065f46;
-        }
+        .host-badge { background: #064e3b; color: #a7f3d0; }
         .chat-container {
-            max-height: 200px;
+            max-height: 180px;
             overflow-y: auto;
-            border: 1px solid #e5e7eb;
-            border-radius: 0.5rem;
-            padding: 0.5rem;
-            background-color: #f9fafb;
-            margin-top: 1rem;
+            margin-top: 0.75rem;
+            display: flex;
+            flex-direction: column;
+            gap: 0.4rem;
         }
         .chat-message {
-            margin-bottom: 0.5rem;
-            padding: 0.5rem;
-            border-radius: 0.375rem;
-            background-color: white;
-            box-shadow: 0 1px 2px rgba(0,0,0,0.05);
-        }
-        .host-message {
-            border-left: 3px solid #10b981;
-        }
-        .guest-message {
-            border-left: 3px solid #3b82f6;
-        }
-        .message-sender {
-            font-weight: 600;
-            margin-right: 0.5rem;
-        }
-        .message-time {
-            font-size: 0.75rem;
-            color: #6b7280;
-        }
-        .reconnecting {
-            animation: pulse 2s infinite;
-        }
-        .youtube-badge {
-            background-color: #ff0000;
-            color: white;
-            font-size: 0.7rem;
-            padding: 0.1rem 0.4rem;
-            border-radius: 0.25rem;
-            margin-left: 0.5rem;
-        }
-        .autoplay-toggle {
-            background-color: #e5e7eb;
-            color: #4b5563;
-            padding: 0.5rem;
-            border-radius: 0.375rem;
-            cursor: pointer;
-            transition: all 0.3s ease;
-        }
-        .autoplay-toggle.active {
-            background-color: #10b981;
-            color: white;
-        }
-        @keyframes pulse {
-            0% { opacity: 1; }
-            50% { opacity: 0.5; }
-            100% { opacity: 1; }
-        }
-        #youtube-player-wrap {
-            position: absolute;
-            width: 1px;
-            height: 1px;
-            overflow: hidden;
-            opacity: 0;
-            pointer-events: none;
-        }
-        .lang-badge {
-            display: inline-block;
-            background: #eef2ff;
-            color: #4338ca;
-            font-size: 0.7rem;
-            padding: 0.15rem 0.5rem;
-            border-radius: 9999px;
-            margin-left: 0.5rem;
-        }
-        #toast-container {
-            position: fixed;
-            bottom: 1.5rem;
-            right: 1.5rem;
-            z-index: 60;
-        }
-        .toast {
-            background: #111827;
-            color: white;
-            padding: 0.75rem 1rem;
+            background: var(--card2);
+            padding: 0.5rem 0.65rem;
             border-radius: 0.5rem;
-            margin-top: 0.5rem;
-            box-shadow: 0 10px 25px rgba(0,0,0,0.2);
-            font-size: 0.875rem;
-            animation: slideIn 0.25s ease;
+            font-size: 0.8rem;
         }
-        @keyframes slideIn {
-            from { transform: translateY(10px); opacity: 0; }
-            to { transform: translateY(0); opacity: 1; }
+        .bottom-nav {
+            position: fixed;
+            bottom: 0;
+            left: 50%;
+            transform: translateX(-50%);
+            width: 100%;
+            max-width: 480px;
+            height: var(--nav-h);
+            padding-bottom: env(safe-area-inset-bottom);
+            background: rgba(26,29,39,0.96);
+            backdrop-filter: blur(12px);
+            border-top: 1px solid #2a2f3d;
+            display: grid;
+            grid-template-columns: repeat(4, 1fr);
+            z-index: 50;
         }
-        @media (max-width: 768px) {
-            body {
-                flex-direction: column;
-                align-items: center;
-                gap: 20px;
-            }
+        .nav-btn {
+            background: none;
+            border: none;
+            color: var(--muted);
+            font-size: 0.65rem;
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            justify-content: center;
+            gap: 0.2rem;
+            min-height: 44px;
+            cursor: pointer;
         }
+        .nav-btn i { font-size: 1.1rem; }
+        .nav-btn.active { color: #a5b4fc; }
+        #youtube-player-wrap { position: absolute; width: 1px; height: 1px; overflow: hidden; opacity: 0; }
+        #toast-container { position: fixed; bottom: calc(var(--nav-h) + 1rem); left: 50%; transform: translateX(-50%); width: calc(100% - 2rem); max-width: 440px; z-index: 60; }
+        .toast { background: #111827; color: white; padding: 0.75rem 1rem; border-radius: 0.75rem; margin-top: 0.5rem; font-size: 0.8rem; box-shadow: 0 10px 30px rgba(0,0,0,0.3); }
+        .modal-overlay {
+            position: fixed; inset: 0; background: rgba(0,0,0,0.7);
+            display: flex; align-items: flex-end; justify-content: center;
+            z-index: 70; padding: 0;
+        }
+        .modal-overlay.hidden { display: none; }
+        .modal-sheet {
+            background: var(--card);
+            width: 100%; max-width: 480px;
+            max-height: 85dvh;
+            border-radius: 1rem 1rem 0 0;
+            padding: 1rem;
+            display: flex; flex-direction: column;
+        }
+        .skeleton {
+            background: linear-gradient(90deg, #222633 25%, #2a2f3d 50%, #222633 75%);
+            background-size: 200% 100%;
+            animation: shimmer 1.2s infinite;
+            border-radius: 0.75rem;
+            height: 120px;
+        }
+        @keyframes shimmer { 0% { background-position: 200% 0; } 100% { background-position: -200% 0; } }
+        .reconnecting { animation: pulse 2s infinite; }
+        @keyframes pulse { 0%,100% { opacity: 1; } 50% { opacity: 0.5; } }
+        .empty-state { text-align: center; color: var(--muted); padding: 2rem 1rem; font-size: 0.875rem; }
+        .hidden { display: none !important; }
     </style>
     <script src="https://www.youtube.com/iframe_api"></script>
 </head>
-<body class="bg-gradient-to-br from-indigo-50 to-purple-100 min-h-screen flex justify-center items-center p-4 relative">
-    <div class="audio-player-card bg-white shadow-xl rounded-2xl p-6 md:p-8 w-full max-w-sm border border-gray-100">
-        <h2 class="text-2xl md:text-3xl font-extrabold text-center text-gray-800 mb-2 tracking-tight">
-            JamSync
-        </h2>
-        <p class="text-center text-xs text-gray-500 mb-6">Listen to YouTube audio together</p>
-        
-        <div id="jam-container" class="mb-6 p-4 bg-gray-50 rounded-lg border border-gray-200">
-            <div class="flex items-center justify-between mb-3">
-                <div class="flex items-center">
-                    <span class="relative flex h-3 w-3 mr-2">
-                        <span id="jam-status-indicator" class="animate-ping absolute inline-flex h-full w-full rounded-full bg-gray-400 opacity-75"></span>
-                        <span id="jam-status-indicator-solid" class="relative inline-flex rounded-full h-3 w-3 bg-gray-500"></span>
-                    </span>
-                    <span id="jam-status-text" class="text-sm font-medium">Jam Mode: Off</span>
-                </div>
-                <button id="jam-toggle" class="px-3 py-1 bg-indigo-600 text-white text-xs rounded-md hover:bg-indigo-700 transition-colors duration-200">
-                    Start Jam
-                </button>
-            </div>
-            
-            <div id="reconnect-container" class="hidden mb-2">
-                <div class="flex items-center text-yellow-600 text-sm">
-                    <i class="fas fa-sync-alt animate-spin mr-2"></i>
-                    <span>Reconnecting...</span>
-                    <button id="cancel-reconnect" class="ml-2 text-xs text-gray-500 hover:text-gray-700">Cancel</button>
-                </div>
-            </div>
-            
-            <div id="jam-host-controls" class="hidden">
-                <div class="flex items-center space-x-2 mb-2">
-                    <input type="text" id="jam-link-input" readonly class="flex-grow px-2 py-1 text-xs border border-gray-300 rounded-md bg-gray-100">
-                    <button id="jam-copy-link" class="px-2 py-1 bg-gray-200 text-gray-700 text-xs rounded-md hover:bg-gray-300 transition-colors duration-200">
-                        <i class="fas fa-copy"></i>
-                    </button>
-                </div>
-                <p class="text-xs text-gray-500">Share this link to invite others</p>
-            </div>
-            
-            <div id="jam-guest-info" class="hidden">
-                <p class="text-xs text-gray-600">Connected to a shared session!</p>
-            </div>
-            
-            <div id="participants-container" class="mt-3 hidden">
-                <div class="text-xs text-gray-500 mb-1">Participants:</div>
-                <div id="participants-list" class="flex flex-wrap"></div>
-            </div>
-            
-            <div id="chat-section" class="mt-4 hidden">
-                <div class="flex items-center mb-2">
-                    <input type="text" id="chat-input" placeholder="Type a message..." 
-                           class="flex-grow px-3 py-2 border border-gray-300 rounded-l-md focus:ring-indigo-500 focus:border-indigo-500 text-sm">
-                    <button id="send-chat-button" class="px-3 py-2 bg-indigo-600 text-white rounded-r-md hover:bg-indigo-700">
-                        <i class="fas fa-paper-plane"></i>
-                    </button>
-                </div>
-                <div id="chat-container" class="chat-container"></div>
-            </div>
+<body>
+<div class="app-shell">
+    <header class="app-header">
+        <h1>JamSync</h1>
+        <div class="sync-pill">
+            <span id="sync-dot" class="sync-dot"></span>
+            <span id="sync-status-text">Offline</span>
         </div>
+    </header>
 
-        <div id="album-art-container" class="w-24 h-24 md:w-32 md:h-32 mx-auto mb-6 bg-gray-200 rounded-xl overflow-hidden shadow-md flex items-center justify-center">
-            <img id="album-art" src="https://placehold.co/128x128/4F46E5/FFFFFF?text=Album+Art"
-                 alt="Album Art" class="w-full h-full object-cover">
-        </div>
-
-        <div class="text-center mb-6">
-            <h3 id="track-title" class="text-lg md:text-xl font-bold text-gray-900 truncate">Song Title Goes Here</h3>
-            <p id="artist-name" class="text-xs md:text-sm text-gray-600 truncate">Artist Name</p>
-        </div>
-
-        <div id="youtube-player-wrap"><div id="youtube-player"></div></div>
-
-        <div class="progress-bar-container w-full mb-4">
-            <input type="range" id="progress-bar" value="0" min="0" max="100" class="w-full h-2 rounded-lg appearance-none cursor-pointer bg-gray-200">
-            <div class="flex justify-between text-xs text-gray-600 mt-2">
-                <span id="current-time">0:00</span>
-                <span id="total-time">0:00</span>
-            </div>
-        </div>
-
-        <div class="flex items-center justify-center space-x-4 mb-6">
-
-            <button id="autoplay-toggle" class="autoplay-toggle text-gray-700 hover:text-indigo-600 focus:outline-none transition-transform duration-200 ease-in-out active:scale-95" title="Toggle Autoplay">
-                <i class="fas fa-infinity"></i>
-            </button>
-
-            <button id="rewind-button" class="text-gray-700 hover:text-indigo-600 focus:outline-none transition-transform duration-200 ease-in-out active:scale-95">
-                <i class="fas fa-backward"></i>
-            </button>
-
-            <button id="play-pause-button" class="w-14 h-14 md:w-16 md:h-16 bg-indigo-600 text-white rounded-full flex items-center justify-center shadow-lg hover:bg-indigo-700 focus:outline-none transition-all duration-300 ease-in-out">
-                <i id="play-pause-icon" class="fas fa-play text-xl md:text-2xl"></i>
-            </button>
-
-            <button id="forward-button" class="text-gray-700 hover:text-indigo-600 focus:outline-none transition-transform duration-200 ease-in-out active:scale-95">
-                <i class="fas fa-forward"></i>
-            </button>
-
-            <button id="next-button" class="text-gray-700 hover:text-indigo-600 focus:outline-none transition-transform duration-200 ease-in-out active:scale-95">
-                <i class="fas fa-forward-step"></i>
-            </button>
-        </div>
-
-        <div class="volume-bar-container flex items-center space-x-3 w-full">
-            <i class="fas fa-volume-down text-gray-600 text-base"></i>
-            <input type="range" id="volume-bar" value="100" min="0" max="100" class="flex-grow h-2 rounded-lg appearance-none cursor-pointer bg-gray-200">
-            <i class="fas fa-volume-up text-gray-600 text-base"></i>
-        </div>
-        
-        <div class="flex flex-col items-center gap-3 mt-6">
-            <button id="play-random-button" class="w-full px-4 py-3 bg-purple-600 text-white rounded-lg shadow hover:bg-purple-700 transition-colors duration-200 text-sm font-semibold">
-                <i class="fas fa-random mr-2"></i>Random Mix
+    <main class="app-main">
+        <section id="tab-home" class="tab-panel active">
+            <h2 class="section-title">
+                <span>Trending Now</span>
                 <span id="language-badge" class="lang-badge">EN</span>
-            </button>
-            <button id="paste-youtube-button" class="w-full px-4 py-2 bg-red-600 text-white rounded-lg shadow hover:bg-red-700 transition-colors duration-200 text-sm">
-                <i class="fab fa-youtube mr-2"></i>Paste YouTube Link
-            </button>
-        </div>
-    </div>
-
-    <div class="playlist-card bg-white shadow-xl rounded-2xl p-6 md:p-8 w-full max-w-sm border border-gray-100">
-        <div class="flex justify-between items-center mb-6">
-            <h2 class="text-2xl md:text-3xl font-extrabold text-gray-800 tracking-tight"> Playlist </h2>
-        </div>
-        <div class="flex justify-center space-x-4 mb-6 flex-wrap">
-            <button id="show-add-options-button" class="px-4 py-2 bg-green-600 text-white rounded-lg shadow hover:bg-green-700 transition-colors duration-200 text-sm">
-                <i class="fas fa-plus mr-2"></i>Add Songs
-            </button>
-            <button id="manage-playlist-button" class="px-4 py-2 bg-gray-200 text-gray-700 rounded-lg shadow hover:bg-gray-300 transition-colors duration-200 text-sm">
-                <i class="fas fa-edit mr-2"></i>Manage Playlist
-            </button>
-        </div>
-        <ul id="playlist-container" class="space-y-3 max-h-80 overflow-y-auto pr-2 mt-6 border-t border-gray-200 pt-6">
-        </ul>
-    </div>
-
-    <div id="unified-search-modal" class="fixed top-0 left-0 w-full h-full bg-black bg-opacity-50 flex items-center justify-center hidden z-50">
-        <div class="bg-white rounded-lg p-6 w-full max-w-md max-h-[80vh] overflow-hidden flex flex-col">
-            <div class="flex justify-between items-center mb-4">
-                <h3 class="text-2xl font-bold text-gray-800">Search Songs</h3>
-                <button id="close-search-modal" class="text-gray-500 hover:text-gray-700 text-xl">
-                    <i class="fas fa-times"></i>
+            </h2>
+            <div id="trending-grid" class="trending-grid">
+                <div class="skeleton"></div><div class="skeleton"></div>
+                <div class="skeleton"></div><div class="skeleton"></div>
+            </div>
+            <div class="btn-row" style="margin-top:1rem">
+                <button id="play-random-button" class="action-btn btn-primary">
+                    <i class="fas fa-random"></i> Random Mix
                 </button>
             </div>
-            
-            <div class="mb-4">
-                <div class="flex space-x-2">
-                    <input type="text" id="unified-search-input" placeholder="Search YouTube or paste a link..." 
-                           class="flex-grow px-3 py-2 border border-gray-300 rounded-md focus:ring-indigo-500 focus:border-indigo-500">
-                    <button id="unified-search-button" class="px-4 py-2 bg-indigo-600 text-white rounded-md hover:bg-indigo-700 transition-colors duration-200">
-                        <i class="fas fa-search"></i>
-                    </button>
+        </section>
+
+        <section id="tab-player" class="tab-panel">
+            <div class="player-card">
+                <div class="album-wrap">
+                    <img id="album-art" src="https://placehold.co/400x400/312e81/c7d2fe?text=JamSync" alt="Album Art">
+                </div>
+                <div class="track-meta">
+                    <h3 id="track-title">Pick a song</h3>
+                    <p id="artist-name">Tap trending or search</p>
+                </div>
+                <div id="youtube-player-wrap"><div id="youtube-player"></div></div>
+                <div class="progress-bar-container">
+                    <input type="range" id="progress-bar" value="0" min="0" max="100">
+                    <div style="display:flex;justify-content:space-between;font-size:0.7rem;color:var(--muted);margin-top:0.35rem">
+                        <span id="current-time">0:00</span>
+                        <span id="total-time">0:00</span>
+                    </div>
+                </div>
+                <div class="controls-row">
+                    <button id="autoplay-toggle" class="ctrl-btn" title="Autoplay"><i class="fas fa-infinity"></i></button>
+                    <button id="rewind-button" class="ctrl-btn"><i class="fas fa-backward"></i></button>
+                    <button id="play-pause-button" class="ctrl-btn play"><i id="play-pause-icon" class="fas fa-play"></i></button>
+                    <button id="forward-button" class="ctrl-btn"><i class="fas fa-forward"></i></button>
+                    <button id="next-button" class="ctrl-btn"><i class="fas fa-forward-step"></i></button>
+                </div>
+                <div style="display:flex;align-items:center;gap:0.5rem;margin-bottom:0.75rem">
+                    <i class="fas fa-volume-down" style="color:var(--muted);font-size:0.8rem"></i>
+                    <input type="range" id="volume-bar" value="100" min="0" max="100" style="flex:1">
+                </div>
+                <div class="btn-row">
+                    <button id="paste-youtube-button" class="action-btn btn-secondary"><i class="fab fa-youtube"></i> Paste Link</button>
+                    <button id="show-add-options-button" class="action-btn btn-secondary"><i class="fas fa-search"></i> Search</button>
                 </div>
             </div>
-            
-            <div class="flex-grow overflow-y-auto">
-                <div id="unified-search-results" class="space-y-2">
-                    <p class="text-gray-500 text-center py-4">Start typing to search for songs...</p>
+        </section>
+
+        <section id="tab-playlist" class="tab-panel">
+            <h2 class="section-title">
+                <span>Queue</span>
+                <button id="manage-playlist-button" class="action-btn btn-secondary" style="width:auto;padding:0.35rem 0.75rem;font-size:0.75rem">Clear</button>
+            </h2>
+            <ul id="playlist-container" style="list-style:none;padding:0;margin:0"></ul>
+        </section>
+
+        <section id="tab-jam" class="tab-panel">
+            <div class="jam-card" id="jam-container">
+                <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:0.75rem">
+                    <div>
+                        <div style="font-weight:600;font-size:0.9rem" id="jam-status-text">Not in a jam</div>
+                        <div style="font-size:0.7rem;color:var(--muted)">Everyone has full control</div>
+                    </div>
+                    <button id="jam-toggle" class="action-btn btn-primary" style="width:auto;padding:0.5rem 1rem">Start Jam</button>
+                </div>
+                <div id="reconnect-container" class="hidden" style="color:#fbbf24;font-size:0.8rem;margin-bottom:0.5rem">
+                    <i class="fas fa-sync-alt fa-spin"></i> Reconnecting...
+                    <button id="cancel-reconnect" style="background:none;border:none;color:var(--muted);margin-left:0.5rem">Cancel</button>
+                </div>
+                <div id="jam-host-controls" class="hidden">
+                    <div style="display:flex;gap:0.5rem;margin-bottom:0.5rem">
+                        <input type="text" id="jam-link-input" readonly style="flex:1;background:var(--card2);border:1px solid #2a2f3d;border-radius:0.5rem;padding:0.5rem;color:var(--text);font-size:0.75rem">
+                        <button id="jam-copy-link" class="action-btn btn-secondary" style="width:auto;padding:0.5rem 0.75rem"><i class="fas fa-copy"></i></button>
+                    </div>
+                </div>
+                <div id="jam-guest-info" class="hidden" style="font-size:0.8rem;color:var(--muted);margin-bottom:0.5rem">Connected — synced with friends</div>
+                <div id="participants-container" class="hidden">
+                    <div style="font-size:0.7rem;color:var(--muted);margin-bottom:0.35rem">In this room</div>
+                    <div id="participants-list"></div>
+                </div>
+                <div id="chat-section" class="hidden" style="margin-top:0.75rem">
+                    <div id="chat-container" class="chat-container"></div>
+                    <div style="display:flex;gap:0.5rem;margin-top:0.5rem">
+                        <input type="text" id="chat-input" placeholder="Message..." style="flex:1;background:var(--card2);border:1px solid #2a2f3d;border-radius:0.5rem;padding:0.6rem;color:var(--text);font-size:0.85rem">
+                        <button id="send-chat-button" class="action-btn btn-primary" style="width:auto;padding:0.6rem 0.9rem"><i class="fas fa-paper-plane"></i></button>
+                    </div>
                 </div>
             </div>
-            
-            <div class="mt-4 pt-4 border-t border-gray-200">
-                <button id="done-search-button" class="w-full px-4 py-2 bg-gray-300 text-gray-800 rounded-md hover:bg-gray-400">
-                    Done
-                </button>
+        </section>
+    </main>
+
+    <nav class="bottom-nav">
+        <button class="nav-btn active" data-tab="home"><i class="fas fa-fire"></i>Trending</button>
+        <button class="nav-btn" data-tab="player"><i class="fas fa-play-circle"></i>Player</button>
+        <button class="nav-btn" data-tab="playlist"><i class="fas fa-list"></i>Queue</button>
+        <button class="nav-btn" data-tab="jam"><i class="fas fa-users"></i>Jam</button>
+    </nav>
+</div>
+
+    <div id="unified-search-modal" class="modal-overlay hidden">
+        <div class="modal-sheet">
+            <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:0.75rem">
+                <h3 style="margin:0;font-size:1rem">Search YouTube</h3>
+                <button id="close-search-modal" style="background:none;border:none;color:var(--muted);font-size:1.25rem"><i class="fas fa-times"></i></button>
             </div>
+            <div style="display:flex;gap:0.5rem;margin-bottom:0.75rem">
+                <input type="text" id="unified-search-input" placeholder="Song name or YouTube link..."
+                       style="flex:1;background:var(--card2);border:1px solid #2a2f3d;border-radius:0.5rem;padding:0.65rem;color:var(--text)">
+                <button id="unified-search-button" class="action-btn btn-primary" style="width:auto;padding:0.65rem 1rem"><i class="fas fa-search"></i></button>
+            </div>
+            <div id="unified-search-results" style="overflow-y:auto;flex:1;min-height:200px">
+                <p class="empty-state">Search or paste a link</p>
+            </div>
+            <button id="done-search-button" class="action-btn btn-secondary" style="margin-top:0.75rem">Close</button>
         </div>
     </div>
 
@@ -1129,8 +1260,9 @@ frontend_html = """
         const jamContainer = document.getElementById('jam-container');
         const jamToggle = document.getElementById('jam-toggle');
         const jamStatusText = document.getElementById('jam-status-text');
-        const jamStatusIndicator = document.getElementById('jam-status-indicator');
-        const jamStatusIndicatorSolid = document.getElementById('jam-status-indicator-solid');
+        const syncDot = document.getElementById('sync-dot');
+        const syncStatusText = document.getElementById('sync-status-text');
+        const trendingGrid = document.getElementById('trending-grid');
         const jamHostControls = document.getElementById('jam-host-controls');
         const jamLinkInput = document.getElementById('jam-link-input');
         const jamCopyLink = document.getElementById('jam-copy-link');
@@ -1153,6 +1285,7 @@ frontend_html = """
         let isHost = false;
         let jamId = null;
         let syncInterval;
+        const SYNC_INTERVAL_MS = 2500;
         let heartbeatInterval;
         let reconnectAttempts = 0;
         let maxReconnectAttempts = 5;
@@ -1161,7 +1294,6 @@ frontend_html = """
         let autoplayEnabled = false;
         let isRotationMode = false;
         let isSeeking = false;
-        let canControlPlayback = true;
         let ytPlayer = null;
         let ytReady = false;
         let pendingPlayback = null;
@@ -1306,17 +1438,27 @@ frontend_html = """
             };
         }
 
+        function switchTab(tabName) {
+            document.querySelectorAll('.tab-panel').forEach(p => p.classList.remove('active'));
+            document.querySelectorAll('.nav-btn').forEach(b => b.classList.remove('active'));
+            const panel = document.getElementById('tab-' + tabName);
+            const btn = document.querySelector(`.nav-btn[data-tab="${tabName}"]`);
+            if (panel) panel.classList.add('active');
+            if (btn) btn.classList.add('active');
+        }
+
+        function updateSyncStatus(connected) {
+            if (connected) {
+                syncDot.classList.add('live');
+                syncStatusText.textContent = jamId ? 'Synced' : 'Online';
+            } else {
+                syncDot.classList.remove('live');
+                syncStatusText.textContent = jamId ? 'Reconnecting' : 'Offline';
+            }
+        }
+
         function updateControlPermissions() {
-            canControlPlayback = !jamId || isHost;
-            const disabled = !canControlPlayback;
-            [playPauseButton, nextButton, rewindButton, forwardButton, progressBar,
-             volumeBar, autoplayToggle, showAddOptionsButton, managePlaylistButton,
-             pasteYoutubeButton, playRandomButton].forEach(el => {
-                if (!el) return;
-                el.disabled = disabled;
-                el.classList.toggle('opacity-50', disabled);
-                el.classList.toggle('cursor-not-allowed', disabled);
-            });
+            updateSyncStatus(!!(jamSocket && jamSocket.readyState === WebSocket.OPEN));
         }
 
         function updateNowPlayingUI(song) {
@@ -1360,20 +1502,18 @@ frontend_html = """
 
         async function playSong(song, seekTime = 0) {
             if (!song) return;
-            if (jamId && !isHost) return;
 
             try {
                 showLoadingIndicator(true);
                 const normalized = loadYouTubeVideo(song, seekTime, true);
                 const playlistIndex = currentPlaylist.findIndex(s => s.id === normalized.id);
                 if (playlistIndex !== -1) currentPlaylist[playlistIndex] = normalized;
+                currentSongIndex = playlistIndex !== -1 ? playlistIndex : currentSongIndex;
 
-                if (jamId && jamSocket && jamSocket.readyState === WebSocket.OPEN && isHost) {
-                    jamSocket.send(JSON.stringify({
-                        type: "song_change",
-                        song: normalized
-                    }));
+                if (jamId && jamSocket && jamSocket.readyState === WebSocket.OPEN) {
+                    jamSocket.send(JSON.stringify({ type: "song_change", song: normalized }));
                 }
+                switchTab('player');
             } catch (error) {
                 console.error("Failed to play song:", error);
                 showToast('Failed to play: ' + error.message);
@@ -1384,7 +1524,6 @@ frontend_html = """
 
 
         function pauseSong() {
-            if (!canControlPlayback) return;
             audioPlayer.pause();
             playPauseIcon.classList.remove('fa-pause');
             playPauseIcon.classList.add('fa-play');
@@ -1394,14 +1533,13 @@ frontend_html = """
                 jamSocket.send(JSON.stringify({
                     type: "player_state_update",
                     is_playing: false,
-                    position: audioPlayer.currentTime,
-                    volume: audioPlayer.volume
+                    position: audioPlayer.currentTime
                 }));
             }
         }
 
         function togglePlayPause() {
-            if (!canControlPlayback || !audioPlayer.currentSong) return;
+            if (!audioPlayer.currentSong) return;
 
             if (isPlaying) {
                 pauseSong();
@@ -1415,8 +1553,7 @@ frontend_html = """
                     jamSocket.send(JSON.stringify({
                         type: "player_state_update",
                         is_playing: true,
-                        position: audioPlayer.currentTime,
-                        volume: audioPlayer.volume
+                        position: audioPlayer.currentTime
                     }));
                 }
             }
@@ -1445,13 +1582,8 @@ frontend_html = """
         // --- Autoplay Functions ---
         function toggleAutoplay() {
             autoplayEnabled = !autoplayEnabled;
-            if (autoplayEnabled) {
-                autoplayToggle.classList.add('active');
-                autoplayToggle.title = 'Autoplay: ON';
-            } else {
-                autoplayToggle.classList.remove('active');
-                autoplayToggle.title = 'Autoplay: OFF';
-            }
+            autoplayToggle.classList.toggle('active', autoplayEnabled);
+            autoplayToggle.title = autoplayEnabled ? 'Autoplay: ON' : 'Autoplay: OFF';
             localStorage.setItem('autoplayEnabled', autoplayEnabled.toString());
         }
 
@@ -1500,9 +1632,8 @@ frontend_html = """
             }
             
             reconnectContainer.classList.remove('hidden');
-            jamStatusText.textContent = 'Jam Mode: Reconnecting...';
-            jamStatusIndicator.classList.add('reconnecting');
-            jamStatusIndicatorSolid.classList.add('reconnecting');
+            jamStatusText.textContent = 'Reconnecting...';
+            updateSyncStatus(false);
             
             const delay = Math.min(1000 * Math.pow(2, reconnectAttempts), 30000);
             reconnectAttempts++;
@@ -1555,11 +1686,7 @@ frontend_html = """
             clearInterval(heartbeatInterval);
             if (reconnectTimeout) clearTimeout(reconnectTimeout);
             jamToggle.textContent = 'Start Jam';
-            jamStatusText.textContent = 'Jam Mode: Off';
-            jamStatusIndicator.classList.remove('bg-green-400', 'bg-blue-400', 'reconnecting');
-            jamStatusIndicator.classList.add('bg-gray-400');
-            jamStatusIndicatorSolid.classList.remove('bg-green-500', 'bg-blue-500', 'reconnecting');
-            jamStatusIndicatorSolid.classList.add('bg-gray-500');
+            jamStatusText.textContent = 'Not in a jam';
             jamHostControls.classList.add('hidden');
             jamGuestInfo.classList.add('hidden');
             participantsContainer.classList.add('hidden');
@@ -1569,6 +1696,7 @@ frontend_html = """
             jamId = null;
             reconnectAttempts = 0;
             isRotationMode = false;
+            updateSyncStatus(false);
         }
 
         function joinJamSession(jamIdToJoin) {
@@ -1604,7 +1732,7 @@ frontend_html = """
                 reconnectAttempts = 0;
                 if (isHost) {
                     jamSocket.send(JSON.stringify({
-                        type: "host_init",
+                        type: "room_init",
                         song: audioPlayer.currentSong,
                         playlist: currentPlaylist,
                         is_playing: isPlaying,
@@ -1615,20 +1743,16 @@ frontend_html = """
                     jamSocket.send(JSON.stringify({ type: 'sync_request' }));
                 }
                 updateControlPermissions();
-                startHeartbeat();
 
-                // Set up UI for jam session
                 jamToggle.textContent = 'Leave Jam';
-                jamStatusText.textContent = isHost ? 'Jam Mode: Hosting' : 'Jam Mode: Connected';
-                jamStatusIndicator.classList.remove('bg-gray-400');
-                jamStatusIndicator.classList.add(isHost ? 'bg-green-400' : 'bg-blue-400');
-                jamStatusIndicatorSolid.classList.remove('bg-gray-500');
-                jamStatusIndicatorSolid.classList.add(isHost ? 'bg-green-500' : 'bg-blue-500');
-                if(isHost) jamHostControls.classList.remove('hidden');
+                jamStatusText.textContent = isHost ? 'Hosting jam' : 'In jam session';
+                if (isHost) jamHostControls.classList.remove('hidden');
                 else jamGuestInfo.classList.remove('hidden');
                 participantsContainer.classList.remove('hidden');
                 chatSection.classList.remove('hidden');
                 jamLinkInput.value = `${window.location.origin}/?jam=${jamId}`;
+                updateSyncStatus(true);
+                startHeartbeat();
             };
 
             jamSocket.onmessage = async (ev) => {
@@ -1717,18 +1841,16 @@ frontend_html = """
         
         // This function sends frequent player state updates to the server.
         function sendPlayerStateUpdate() {
-            if (jamId && jamSocket && jamSocket.readyState === WebSocket.OPEN && isPlaying && isHost) {
+            if (jamId && jamSocket && jamSocket.readyState === WebSocket.OPEN && isPlaying) {
                 jamSocket.send(JSON.stringify({
                     type: "player_state_update",
                     is_playing: isPlaying,
-                    position: audioPlayer.currentTime,
-                    volume: audioPlayer.volume
+                    position: audioPlayer.currentTime
                 }));
             }
         }
 
         function handleSyncMessage(data) {
-            // If we receive a song that's different from the current one, treat it as a song change.
             if (data.song && (!audioPlayer.currentSong || data.song.id !== audioPlayer.currentSong.id)) {
                 handleSongChange(data);
                 return;
@@ -1754,7 +1876,9 @@ frontend_html = """
             if (typeof data.volume !== 'undefined' && Math.abs(audioPlayer.volume - data.volume) > 0.05) {
                 audioPlayer.volume = data.volume;
                 volumeBar.value = Math.round(audioPlayer.volume * 100);
-                volumeBar.style.setProperty('--volume', volumeBar.value + '%');
+            }
+            if (data.actor && data.actor !== username) {
+                showToast(data.actor + ' updated playback');
             }
         }
 
@@ -1796,72 +1920,47 @@ frontend_html = """
         }
 
         function syncPlaylistWithServer() {
-            if (jamId && jamSocket && jamSocket.readyState === WebSocket.OPEN && isHost) {
-                jamSocket.send(JSON.stringify({
-                    type: 'playlist_update',
-                    playlist: currentPlaylist
-                }));
+            if (jamId && jamSocket && jamSocket.readyState === WebSocket.OPEN) {
+                jamSocket.send(JSON.stringify({ type: 'playlist_update', playlist: currentPlaylist }));
             }
         }
 
-        // --- Playlist management ---
         function renderPlaylist() {
             playlistContainer.innerHTML = '';
             if (!currentPlaylist.length) {
-                playlistContainer.innerHTML = '<p class="text-gray-500 text-center py-4">Playlist is empty.</p>';
-                managePlaylistButton.disabled = true;
-                managePlaylistButton.classList.add('opacity-50','cursor-not-allowed');
+                playlistContainer.innerHTML = '<li class="empty-state">Queue is empty — pick from Trending</li>';
                 return;
             }
-            managePlaylistButton.disabled = false;
-            managePlaylistButton.classList.remove('opacity-50','cursor-not-allowed');
-            
+
             const currentSongId = audioPlayer.currentSong ? audioPlayer.currentSong.id : null;
             currentSongIndex = currentSongId ? currentPlaylist.findIndex(s => s.id === currentSongId) : -1;
 
-            // Auto-load first song for host or solo mode only
-            if (currentSongIndex === -1 && currentPlaylist.length > 0 && (!jamId || isHost)) {
-                currentSongIndex = 0;
-                playSong(currentPlaylist[0]);
-            }
-
             currentPlaylist.forEach((song, idx) => {
                 const li = document.createElement('li');
-                li.className = `playlist-item flex items-center justify-between p-3 rounded-lg shadow-sm mb-2 cursor-pointer transition-all duration-200 ease-in-out ${idx === currentSongIndex ? 'current-song' : 'bg-gray-50 hover:bg-gray-100'}`;
+                li.className = 'playlist-item' + (idx === currentSongIndex ? ' current-song' : '');
                 li.dataset.songId = song.id;
                 li.innerHTML = `
-                    <div class="flex items-center flex-grow min-w-0">
-                        <img src="${song.thumbnail || 'https://placehold.co/40x40/CCCCCC/FFFFFF?text=MP3'}" alt="Thumb" class="w-10 h-10 rounded-md mr-3 object-cover">
-                        <div class="min-w-0 flex-grow">
-                            <p class="font-medium text-sm truncate">${song.title}</p>
-                            <p class="text-xs text-gray-500 truncate">${song.artist || 'Unknown Artist'}</p>
-                        </div>
-                        ${song.source === 'youtube' ? '<span class="youtube-badge">YT</span>' : ''}
+                    <img src="${song.thumbnail || 'https://i.ytimg.com/vi/' + song.video_id + '/hqdefault.jpg'}" alt="">
+                    <div class="meta">
+                        <p>${song.title}</p>
+                        <span>${song.artist || 'YouTube'}</span>
                     </div>
-                    <button class="remove-song-button text-gray-400 hover:text-red-600 ml-3 focus:outline-none" data-song-id="${song.id}">
-                        <i class="fas fa-times"></i>
-                    </button>
+                    <button class="remove-song-button ctrl-btn" data-song-id="${song.id}" style="font-size:0.8rem"><i class="fas fa-times"></i></button>
                 `;
                 playlistContainer.appendChild(li);
 
                 li.addEventListener('click', (e) => {
                     if (e.target.closest('.remove-song-button')) return;
-                    if (!canControlPlayback) return;
-                    if (currentSongIndex !== idx) {
-                        currentSongIndex = idx;
-                        isRotationMode = false;
-                        playSong(currentPlaylist[currentSongIndex]);
-                    } else if (!isPlaying) {
-                        togglePlayPause();
-                    }
+                    currentSongIndex = idx;
+                    isRotationMode = false;
+                    playSong(currentPlaylist[currentSongIndex]);
                 });
             });
 
             document.querySelectorAll('.remove-song-button').forEach(btn => {
                 btn.addEventListener('click', (e) => {
                     e.stopPropagation();
-                    const id = e.currentTarget.dataset.songId;
-                    removeSongFromPlaylist(id);
+                    removeSongFromPlaylist(e.currentTarget.dataset.songId);
                 });
             });
         }
@@ -1875,7 +1974,6 @@ frontend_html = """
         }
 
         function removeSongFromPlaylist(songId) {
-            if (!canControlPlayback) return;
             const idx = currentPlaylist.findIndex(s => s.id === songId);
             if (idx === -1) return;
 
@@ -1900,10 +1998,7 @@ frontend_html = """
         }
         
         function playNextSong() {
-            if (!canControlPlayback || !currentPlaylist.length) {
-                resetPlayerUI();
-                return;
-            }
+            if (!currentPlaylist.length) { resetPlayerUI(); return; }
             isRotationMode = false;
             currentSongIndex = (currentSongIndex + 1) % currentPlaylist.length;
             playSong(currentPlaylist[currentSongIndex]);
@@ -1911,7 +2006,6 @@ frontend_html = """
         }
 
         async function playRandomByLanguage() {
-            if (!canControlPlayback) return;
             try {
                 showLoadingIndicator(true);
                 const lang = detectUserLanguage();
@@ -1940,7 +2034,7 @@ frontend_html = """
         }
 
         async function playNextAndRotate() {
-            if (!canControlPlayback || !currentPlaylist.length) return resetPlayerUI();
+            if (!currentPlaylist.length) return resetPlayerUI();
 
             const lastPlayedIndex = currentSongIndex;
             currentPlaylist.splice(lastPlayedIndex, 1);
@@ -1974,7 +2068,7 @@ frontend_html = """
             }
             if (isRotationMode) {
                 playNextAndRotate();
-            } else if (jamId && jamSocket && jamSocket.readyState === WebSocket.OPEN && isHost) {
+            } else if (jamId && jamSocket && jamSocket.readyState === WebSocket.OPEN) {
                 jamSocket.send(JSON.stringify({ type: 'song_ended' }));
             } else if (!jamId) {
                 playNextSong();
@@ -1982,7 +2076,6 @@ frontend_html = """
         }
 
         function clearPlaylist() {
-            if (!canControlPlayback) return;
             if (!currentPlaylist.length) return;
             if (!confirm('Clear the entire playlist?')) return;
             isRotationMode = false;
@@ -1994,13 +2087,42 @@ frontend_html = """
         }
 
         function toggleManagePlaylist() {
-            if (!canControlPlayback) return;
-            if (!currentPlaylist.length) {
-                showToast('Playlist is empty');
-                return;
+            if (!currentPlaylist.length) { showToast('Queue is empty'); return; }
+            if (confirm('Clear entire queue?')) clearPlaylist();
+        }
+
+        async function loadTrending() {
+            const lang = detectUserLanguage();
+            updateLanguageBadge();
+            trendingGrid.innerHTML = '<div class="skeleton"></div><div class="skeleton"></div><div class="skeleton"></div><div class="skeleton"></div>';
+            try {
+                const res = await fetch(`/youtube/trending?lang=${encodeURIComponent(lang)}&limit=12`);
+                const data = await res.json();
+                trendingGrid.innerHTML = '';
+                if (!data.results || !data.results.length) {
+                    trendingGrid.innerHTML = '<p class="empty-state">No trending songs found</p>';
+                    return;
+                }
+                data.results.forEach(item => {
+                    const card = document.createElement('div');
+                    card.className = 'trend-card';
+                    card.innerHTML = `
+                        <img src="${item.thumbnail}" alt="" loading="lazy">
+                        <div class="info">
+                            <div class="title">${item.title}</div>
+                            <div class="artist">${item.artist || 'YouTube'}</div>
+                        </div>`;
+                    card.addEventListener('click', async () => {
+                        const song = buildYouTubeSong(item, item.id);
+                        addSongToPlaylist(song);
+                        currentSongIndex = currentPlaylist.length - 1;
+                        await playSong(song);
+                    });
+                    trendingGrid.appendChild(card);
+                });
+            } catch (e) {
+                trendingGrid.innerHTML = '<p class="empty-state">Could not load trending</p>';
             }
-            const action = confirm('Clear entire playlist?\n\nOK = Clear all\nCancel = keep playlist');
-            if (action) clearPlaylist();
         }
         
         function resetPlayerUI() {
@@ -2074,7 +2196,6 @@ frontend_html = """
 
         // --- Unified Search Functions ---
         function openUnifiedSearchModal() {
-            if (!canControlPlayback) return;
             unifiedSearchModal.classList.remove('hidden');
             unifiedSearchInput.value = '';
             unifiedSearchResults.innerHTML = '<p class="text-gray-500 text-center py-4">Search YouTube or paste a link...</p>';
@@ -2122,18 +2243,15 @@ frontend_html = """
 
         function createSearchResultItem(item, source) {
             const resultDiv = document.createElement('div');
-            resultDiv.className = 'search-result flex items-center justify-between p-3 bg-gray-100 rounded-md mb-2 hover:bg-gray-200 transition-colors';
-            
+            resultDiv.className = 'playlist-item';
+            const vid = item.id || item.video_id;
             resultDiv.innerHTML = `
-                <div class="flex items-center min-w-0 flex-grow cursor-pointer">
-                    <img src="${item.thumbnail || 'https://placehold.co/40x40/CCCCCC/FFFFFF?text=MP3'}" class="w-10 h-10 rounded-md mr-3 object-cover">
-                    <div class="min-w-0 flex-grow">
-                        <p class="font-medium text-sm truncate">${item.title}</p>
-                        <p class="text-xs text-gray-500 truncate">${item.artist || 'Unknown Artist'}</p>
-                    </div>
-                    ${source === 'youtube' ? '<span class="youtube-badge">YT</span>' : ''}
+                <img src="${item.thumbnail || 'https://i.ytimg.com/vi/' + vid + '/hqdefault.jpg'}" alt="">
+                <div class="meta" style="cursor:pointer">
+                    <p>${item.title}</p>
+                    <span>${item.artist || 'YouTube'}</span>
                 </div>
-                <button class="add-search-result ml-3 px-3 py-1 bg-indigo-500 text-white text-xs rounded-md hover:bg-indigo-600">Add</button>
+                <button class="add-search-result action-btn btn-primary" style="width:auto;padding:0.35rem 0.6rem;font-size:0.7rem">Add</button>
             `;
             
             const addButton = resultDiv.querySelector('.add-search-result');
@@ -2143,9 +2261,9 @@ frontend_html = """
                 addButton.disabled = true;
 
                 try {
-                    addSongToPlaylist(buildYouTubeSong(item, item.id));
+                    addSongToPlaylist(buildYouTubeSong(item, vid));
                     addButton.textContent = 'Added';
-                    addButton.classList.replace('bg-indigo-500', 'bg-gray-400');
+                    addButton.disabled = true;
                 } catch (error) {
                     alert('Failed to add song: ' + error.message);
                     addButton.textContent = 'Add';
@@ -2155,8 +2273,8 @@ frontend_html = """
                 }
             });
             
-            resultDiv.querySelector('.min-w-0').addEventListener('click', () => {
-                playYouTubeAudio(item.id || item.video_id, true);
+            resultDiv.querySelector('.meta').addEventListener('click', () => {
+                playYouTubeAudio(vid, true);
                 closeUnifiedSearchModal();
             });
             return resultDiv;
@@ -2174,10 +2292,10 @@ frontend_html = """
             currentTimeSpan.textContent = formatTime(seekTime);
         });
         progressBar.addEventListener('change', () => {
-            if (!canControlPlayback || isNaN(audioPlayer.duration)) return;
+            if (isNaN(audioPlayer.duration)) return;
             const seekTime = (progressBar.value / 100) * audioPlayer.duration;
             audioPlayer.currentTime = seekTime;
-            if (jamId && jamSocket && jamSocket.readyState === WebSocket.OPEN && isHost) {
+            if (jamId && jamSocket && jamSocket.readyState === WebSocket.OPEN) {
                 jamSocket.send(JSON.stringify({ type: 'seek', position: seekTime }));
             }
         });
@@ -2185,27 +2303,23 @@ frontend_html = """
         volumeBar.addEventListener('input', (e) => audioPlayer.volume = e.target.value / 100);
 
         nextButton.addEventListener('click', () => {
-            if (!canControlPlayback || !currentPlaylist.length) return;
+            if (!currentPlaylist.length) return;
             if (isRotationMode) playNextAndRotate();
             else playNextSong();
         });
-        autoplayToggle.addEventListener('click', toggleAutoplay);
         rewindButton.addEventListener('click', () => {
-            if (!canControlPlayback) return;
             const newTime = Math.max(0, audioPlayer.currentTime - 10);
             audioPlayer.currentTime = newTime;
-            if (jamId && isHost) jamSocket.send(JSON.stringify({ type: 'seek', position: newTime }));
+            if (jamId && jamSocket) jamSocket.send(JSON.stringify({ type: 'seek', position: newTime }));
         });
         forwardButton.addEventListener('click', () => {
-            if (!canControlPlayback) return;
             const newTime = Math.min(audioPlayer.duration || 0, audioPlayer.currentTime + 10);
             audioPlayer.currentTime = newTime;
-            if (jamId && isHost) jamSocket.send(JSON.stringify({ type: 'seek', position: newTime }));
+            if (jamId && jamSocket) jamSocket.send(JSON.stringify({ type: 'seek', position: newTime }));
         });
 
         playRandomButton.addEventListener('click', playRandomByLanguage);
         pasteYoutubeButton.addEventListener('click', async () => {
-            if (!canControlPlayback) return;
             const link = prompt('Paste a YouTube URL or video ID:');
             if (!link) return;
             const videoId = extractYouTubeVideoId(link);
@@ -2244,11 +2358,17 @@ frontend_html = """
         cancelReconnectButton.addEventListener('click', cancelReconnect);
         jamToggle.addEventListener('click', () => jamId ? endJamSession() : startJamSession());
 
+        document.querySelectorAll('.nav-btn').forEach(btn => {
+            btn.addEventListener('click', () => switchTab(btn.dataset.tab));
+        });
+        autoplayToggle.addEventListener('click', toggleAutoplay);
+
         document.addEventListener('DOMContentLoaded', () => {
             resetPlayerUI();
             renderPlaylist();
-            updateControlPermissions();
             updateLanguageBadge();
+            loadTrending();
+            updateSyncStatus(false);
             volumeBar.value = Math.round((audioPlayer.volume || 1) * 100);
             volumeBar.style.setProperty('--volume', volumeBar.value + '%');
             const savedAutoplay = localStorage.getItem('autoplayEnabled');
@@ -2261,7 +2381,7 @@ frontend_html = """
             if (jamParam) joinJamSession(jamParam);
             
             // Start interval to send player state updates
-            syncInterval = setInterval(sendPlayerStateUpdate, 1000); // Send updates every second
+            syncInterval = setInterval(sendPlayerStateUpdate, SYNC_INTERVAL_MS);
         });
     </script>
 </body>
