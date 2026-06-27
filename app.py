@@ -49,7 +49,7 @@ async def serve_ads():
 # ----------------------------
 # Config / State
 # ----------------------------
-APP_VERSION = "3.1.3"
+APP_VERSION = "3.1.4"
 SYNC_THROTTLE_SEC = 2.5  # low-bandwidth sync interval
 active_jams: Dict[str, Dict] = {}  # in-memory jam sessions
 _api_cache: Dict[str, tuple] = {}  # key -> (expires_at, payload)
@@ -713,14 +713,17 @@ frontend_html = """
     <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.0.0-beta3/css/all.min.css">
     <style>
         :root {
-            --bg: #0f1117;
-            --card: #1a1d27;
-            --card2: #222633;
-            --text: #f3f4f6;
-            --muted: #9ca3af;
-            --accent: #6366f1;
-            --accent2: #8b5cf6;
-            --success: #10b981;
+            --bg: #071525;
+            --bg2: #0c2340;
+            --card: #0f2d52;
+            --card2: #153a66;
+            --border: #1e4d82;
+            --text: #e8f4ff;
+            --muted: #8eb8e8;
+            --accent: #2563eb;
+            --accent2: #38bdf8;
+            --accent-soft: #1d4ed8;
+            --success: #22c55e;
             --danger: #ef4444;
             --nav-h: 64px;
             --header-h: 56px;
@@ -728,7 +731,7 @@ frontend_html = """
         * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
         body {
             font-family: 'Inter', sans-serif;
-            background: var(--bg);
+            background: linear-gradient(180deg, var(--bg) 0%, var(--bg2) 45%, #0a1f38 100%);
             color: var(--text);
             margin: 0;
             min-height: 100dvh;
@@ -751,15 +754,15 @@ frontend_html = """
             align-items: center;
             justify-content: space-between;
             padding: 0 1rem;
-            background: rgba(15,17,23,0.92);
+            background: rgba(7, 21, 37, 0.94);
             backdrop-filter: blur(12px);
-            border-bottom: 1px solid #2a2f3d;
+            border-bottom: 1px solid var(--border);
         }
         .app-header h1 {
             font-size: 1.125rem;
             font-weight: 700;
             margin: 0;
-            background: linear-gradient(90deg, #a5b4fc, #c4b5fd);
+            background: linear-gradient(90deg, #60a5fa, #38bdf8);
             -webkit-background-clip: text;
             -webkit-text-fill-color: transparent;
         }
@@ -772,6 +775,7 @@ frontend_html = """
             background: var(--card);
             padding: 0.25rem 0.6rem;
             border-radius: 999px;
+            border: 1px solid var(--border);
         }
         .sync-dot {
             width: 8px;
@@ -793,10 +797,11 @@ frontend_html = """
         }
         .lang-badge {
             font-size: 0.65rem;
-            background: #312e81;
-            color: #c7d2fe;
+            background: #1e40af;
+            color: #bfdbfe;
             padding: 0.15rem 0.5rem;
             border-radius: 999px;
+            border: 1px solid #3b82f6;
         }
         .trending-list {
             display: flex;
@@ -808,26 +813,50 @@ frontend_html = """
             font-size: 0.85rem;
             flex-shrink: 0;
         }
+        .player-layout {
+            display: flex;
+            flex-direction: column;
+            gap: 0.85rem;
+        }
         .player-queue-section {
-            margin-top: 1rem;
+            background: var(--card);
+            border: 1px solid var(--border);
+            border-radius: 1rem;
+            padding: 0.85rem;
+            box-shadow: 0 8px 24px rgba(37, 99, 235, 0.12);
         }
         .player-queue-section .section-title {
-            margin-bottom: 0.5rem;
+            margin-bottom: 0.65rem;
+        }
+        .queue-count-badge {
+            font-size: 0.65rem;
+            background: var(--accent);
+            color: white;
+            padding: 0.15rem 0.5rem;
+            border-radius: 999px;
+            margin-left: 0.35rem;
+            font-weight: 600;
         }
         #player-queue-container {
-            max-height: 42dvh;
-            overflow-y: auto;
-            -webkit-overflow-scrolling: touch;
+            max-height: none;
+            overflow-y: visible;
+        }
+        #tab-player.active {
+            display: flex;
+            flex-direction: column;
+            gap: 0.85rem;
         }
         .player-card.compact-player .album-wrap {
-            max-width: 160px;
-            margin-bottom: 0.75rem;
+            max-width: 150px;
+            margin-bottom: 0.65rem;
+            box-shadow: 0 16px 32px rgba(37, 99, 235, 0.25);
         }
         .player-card {
             background: var(--card);
-            border: 1px solid #2a2f3d;
+            border: 1px solid var(--border);
             border-radius: 1rem;
             padding: 1rem;
+            box-shadow: 0 8px 24px rgba(37, 99, 235, 0.1);
         }
         .album-wrap {
             width: 100%;
@@ -847,7 +876,7 @@ frontend_html = """
             appearance: none;
             width: 100%;
             height: 6px;
-            background: #374151;
+            background: #1e3a5f;
             border-radius: 999px;
             outline: none;
         }
@@ -860,7 +889,7 @@ frontend_html = """
             border: 2px solid white;
         }
         .progress-bar-container input[type="range"] {
-            background: linear-gradient(to right, var(--accent) var(--progress, 0%), #374151 var(--progress, 0%));
+            background: linear-gradient(to right, var(--accent) var(--progress, 0%), #1e3a5f var(--progress, 0%));
         }
         .controls-row {
             display: flex;
@@ -886,9 +915,9 @@ frontend_html = """
             font-size: 1.25rem;
             width: 56px;
             height: 56px;
-            box-shadow: 0 8px 24px rgba(99,102,241,0.4);
+            box-shadow: 0 8px 24px rgba(37, 99, 235, 0.45);
         }
-        .ctrl-btn.active { color: var(--success); }
+        .ctrl-btn.active { color: var(--accent2); }
         .action-btn {
             width: 100%;
             padding: 0.75rem;
@@ -901,7 +930,7 @@ frontend_html = """
             touch-action: manipulation;
         }
         .btn-primary { background: linear-gradient(135deg, var(--accent), var(--accent2)); color: white; }
-        .btn-secondary { background: var(--card2); color: var(--text); border: 1px solid #2a2f3d; }
+        .btn-secondary { background: var(--card2); color: var(--text); border: 1px solid var(--border); }
         .btn-danger { background: #7f1d1d; color: #fecaca; }
         .btn-row { display: flex; gap: 0.5rem; margin-top: 0.75rem; }
         .btn-row .action-btn { flex: 1; }
@@ -910,29 +939,43 @@ frontend_html = """
             align-items: center;
             gap: 0.65rem;
             padding: 0.65rem;
-            background: var(--card);
-            border: 1px solid #2a2f3d;
+            background: var(--card2);
+            border: 1px solid var(--border);
             border-radius: 0.75rem;
             margin-bottom: 0.5rem;
             cursor: pointer;
             touch-action: manipulation;
+            transition: border-color 0.15s, background 0.15s;
         }
-        .playlist-item.current-song { border-color: var(--accent); background: #1e1b4b; }
+        .playlist-item:active { border-color: var(--accent2); }
+        .playlist-item.current-song {
+            border-color: var(--accent2);
+            background: linear-gradient(90deg, #1e3a8a, #1e40af);
+            box-shadow: 0 4px 14px rgba(56, 189, 248, 0.2);
+        }
+        .queue-index {
+            width: 1.5rem;
+            text-align: center;
+            font-size: 0.7rem;
+            color: var(--muted);
+            flex-shrink: 0;
+        }
+        .playlist-item.current-song .queue-index { color: #bfdbfe; font-weight: 700; }
         .playlist-item img { width: 44px; height: 44px; border-radius: 0.5rem; object-fit: cover; }
         .playlist-item .meta { flex: 1; min-width: 0; }
         .playlist-item .meta p { margin: 0; font-size: 0.8rem; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
         .playlist-item .meta span { font-size: 0.7rem; color: var(--muted); }
         .jam-card {
             background: var(--card);
-            border: 1px solid #2a2f3d;
+            border: 1px solid var(--border);
             border-radius: 1rem;
             padding: 1rem;
         }
         .participant-badge {
             display: inline-flex;
             align-items: center;
-            background: #1e1b4b;
-            color: #c7d2fe;
+            background: #1e3a8a;
+            color: #bfdbfe;
             padding: 0.2rem 0.5rem;
             border-radius: 999px;
             font-size: 0.7rem;
@@ -962,9 +1005,9 @@ frontend_html = """
             max-width: 480px;
             height: var(--nav-h);
             padding-bottom: env(safe-area-inset-bottom);
-            background: rgba(26,29,39,0.96);
+            background: rgba(12, 35, 64, 0.97);
             backdrop-filter: blur(12px);
-            border-top: 1px solid #2a2f3d;
+            border-top: 1px solid var(--border);
             display: grid;
             grid-template-columns: repeat(4, 1fr);
             z-index: 50;
@@ -983,10 +1026,10 @@ frontend_html = """
             cursor: pointer;
         }
         .nav-btn i { font-size: 1.1rem; }
-        .nav-btn.active { color: #a5b4fc; }
+        .nav-btn.active { color: #60a5fa; }
         #youtube-player-wrap { position: absolute; width: 1px; height: 1px; overflow: hidden; opacity: 0; }
         #toast-container { position: fixed; bottom: calc(var(--nav-h) + 1rem); left: 50%; transform: translateX(-50%); width: calc(100% - 2rem); max-width: 440px; z-index: 60; }
-        .toast { background: #111827; color: white; padding: 0.75rem 1rem; border-radius: 0.75rem; margin-top: 0.5rem; font-size: 0.8rem; box-shadow: 0 10px 30px rgba(0,0,0,0.3); }
+        .toast { background: #0f2d52; color: white; padding: 0.75rem 1rem; border-radius: 0.75rem; margin-top: 0.5rem; font-size: 0.8rem; box-shadow: 0 10px 30px rgba(37,99,235,0.25); border: 1px solid var(--border); }
         .modal-overlay {
             position: fixed; inset: 0; background: rgba(0,0,0,0.7);
             display: flex; align-items: flex-end; justify-content: center;
@@ -1002,7 +1045,7 @@ frontend_html = """
             display: flex; flex-direction: column;
         }
         .skeleton {
-            background: linear-gradient(90deg, #222633 25%, #2a2f3d 50%, #222633 75%);
+            background: linear-gradient(90deg, #153a66 25%, #1e4d82 50%, #153a66 75%);
             background-size: 200% 100%;
             animation: shimmer 1.2s infinite;
             border-radius: 0.75rem;
@@ -1027,7 +1070,7 @@ frontend_html = """
 <body>
 <div class="app-shell">
     <header class="app-header">
-        <h1>JamSync <span id="app-version" style="font-size:0.65rem;color:#6b7280;font-weight:400">v3.1.3</span></h1>
+        <h1>JamSync <span id="app-version" style="font-size:0.65rem;color:#60a5fa;font-weight:400">v3.1.4</span></h1>
         <div class="sync-pill">
             <span id="sync-dot" class="sync-dot"></span>
             <span id="sync-status-text">Offline</span>
@@ -1055,9 +1098,10 @@ frontend_html = """
         </section>
 
         <section id="tab-player" class="tab-panel">
+            <div class="player-layout">
             <div class="player-card compact-player">
                 <div class="album-wrap">
-                    <img id="album-art" src="https://placehold.co/400x400/312e81/c7d2fe?text=JamSync" alt="Album Art">
+                    <img id="album-art" src="https://placehold.co/400x400/1e40af/bfdbfe?text=JamSync" alt="Album Art">
                 </div>
                 <div class="track-meta">
                     <h3 id="track-title">Pick a song</h3>
@@ -1090,10 +1134,11 @@ frontend_html = """
             </div>
             <div class="player-queue-section">
                 <h2 class="section-title">
-                    <span>Queue</span>
+                    <span>Up Next <span id="queue-count-badge" class="queue-count-badge">0</span></span>
                     <button id="manage-playlist-button-player" class="action-btn btn-secondary" style="width:auto;padding:0.35rem 0.75rem;font-size:0.75rem">Clear</button>
                 </h2>
-                <ul id="player-queue-container" style="list-style:none;padding:0;margin:0"></ul>
+                <ul id="player-queue-container" class="queue-list" style="list-style:none;padding:0;margin:0"></ul>
+            </div>
             </div>
         </section>
 
@@ -1120,7 +1165,7 @@ frontend_html = """
                 </div>
                 <div id="jam-host-controls" class="hidden">
                     <div style="display:flex;gap:0.5rem;margin-bottom:0.5rem">
-                        <input type="text" id="jam-link-input" readonly style="flex:1;background:var(--card2);border:1px solid #2a2f3d;border-radius:0.5rem;padding:0.5rem;color:var(--text);font-size:0.75rem">
+                        <input type="text" id="jam-link-input" readonly style="flex:1;background:var(--card2);border:1px solid var(--border);border-radius:0.5rem;padding:0.5rem;color:var(--text);font-size:0.75rem">
                         <button id="jam-copy-link" class="action-btn btn-secondary" style="width:auto;padding:0.5rem 0.75rem"><i class="fas fa-copy"></i></button>
                     </div>
                 </div>
@@ -1132,7 +1177,7 @@ frontend_html = """
                 <div id="chat-section" class="hidden" style="margin-top:0.75rem">
                     <div id="chat-container" class="chat-container"></div>
                     <div style="display:flex;gap:0.5rem;margin-top:0.5rem">
-                        <input type="text" id="chat-input" placeholder="Message..." style="flex:1;background:var(--card2);border:1px solid #2a2f3d;border-radius:0.5rem;padding:0.6rem;color:var(--text);font-size:0.85rem">
+                        <input type="text" id="chat-input" placeholder="Message..." style="flex:1;background:var(--card2);border:1px solid var(--border);border-radius:0.5rem;padding:0.6rem;color:var(--text);font-size:0.85rem">
                         <button id="send-chat-button" class="action-btn btn-primary" style="width:auto;padding:0.6rem 0.9rem"><i class="fas fa-paper-plane"></i></button>
                     </div>
                 </div>
@@ -1156,7 +1201,7 @@ frontend_html = """
             </div>
             <div style="display:flex;gap:0.5rem;margin-bottom:0.75rem">
                 <input type="text" id="unified-search-input" placeholder="Song name or YouTube link..."
-                       style="flex:1;background:var(--card2);border:1px solid #2a2f3d;border-radius:0.5rem;padding:0.65rem;color:var(--text)">
+                       style="flex:1;background:var(--card2);border:1px solid var(--border);border-radius:0.5rem;padding:0.65rem;color:var(--text)">
                 <button id="unified-search-button" class="action-btn btn-primary" style="width:auto;padding:0.65rem 1rem"><i class="fas fa-search"></i></button>
             </div>
             <div id="unified-search-results" style="overflow-y:auto;flex:1;min-height:200px">
@@ -1181,6 +1226,7 @@ frontend_html = """
         const albumArt = document.getElementById('album-art');
         const playlistContainer = document.getElementById('playlist-container');
         const playerQueueContainer = document.getElementById('player-queue-container');
+        const queueCountBadge = document.getElementById('queue-count-badge');
         const nextButton = document.getElementById('next-button');
         const rewindButton = document.getElementById('rewind-button');
         const forwardButton = document.getElementById('forward-button');
@@ -1899,11 +1945,11 @@ frontend_html = """
             }
         }
 
-        function renderPlaylistToContainer(container, { showRemove = true } = {}) {
+        function renderPlaylistToContainer(container, { showRemove = true, showIndex = false } = {}) {
             if (!container) return;
             container.innerHTML = '';
             if (!currentPlaylist.length) {
-                container.innerHTML = '<li class="empty-state">Queue is empty — pick from Trending</li>';
+                container.innerHTML = '<li class="empty-state">Queue is empty — add from Trending or Search</li>';
                 return;
             }
 
@@ -1914,7 +1960,9 @@ frontend_html = """
                 const li = document.createElement('li');
                 li.className = 'playlist-item' + (idx === currentSongIndex ? ' current-song' : '');
                 li.dataset.songId = song.id;
+                const indexHtml = showIndex ? `<span class="queue-index">${idx + 1}</span>` : '';
                 li.innerHTML = `
+                    ${indexHtml}
                     <img src="${song.thumbnail || 'https://i.ytimg.com/vi/' + song.video_id + '/hqdefault.jpg'}" alt="">
                     <div class="meta">
                         <p>${song.title}</p>
@@ -1940,9 +1988,14 @@ frontend_html = """
             });
         }
 
+        function updateQueueCountBadge() {
+            if (queueCountBadge) queueCountBadge.textContent = String(currentPlaylist.length);
+        }
+
         function renderPlaylist() {
-            renderPlaylistToContainer(playlistContainer, { showRemove: true });
-            renderPlaylistToContainer(playerQueueContainer, { showRemove: true });
+            renderPlaylistToContainer(playlistContainer, { showRemove: true, showIndex: true });
+            renderPlaylistToContainer(playerQueueContainer, { showRemove: true, showIndex: true });
+            updateQueueCountBadge();
         }
 
         function addSongToPlaylist(song) {

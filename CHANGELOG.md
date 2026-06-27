@@ -1,5 +1,10 @@
 # Changelog
 
+## 2026-06-27 — v3.1.4
+
+- Blue UI theme across the app
+- Player tab: **Up Next** queue list directly below player with track numbers and count badge
+
 ## 2026-06-27 — v3.1.3
 
 - Trending tab always loads **Telugu** songs (`lang=te`)
