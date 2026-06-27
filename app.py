@@ -8,6 +8,7 @@ import logging
 import random
 import shutil
 import asyncio
+import concurrent.futures
 from datetime import datetime
 from typing import Dict, Optional
 
@@ -49,11 +50,13 @@ async def serve_ads():
 # ----------------------------
 # Config / State
 # ----------------------------
-APP_VERSION = "3.1.4"
-SYNC_THROTTLE_SEC = 2.5  # low-bandwidth sync interval
+APP_VERSION = "3.2.0"
+SYNC_THROTTLE_SEC = 2.5  # low-bandwidth sync interval (clients use 5s on slow networks)
 active_jams: Dict[str, Dict] = {}  # in-memory jam sessions
 _api_cache: Dict[str, tuple] = {}  # key -> (expires_at, payload)
-CACHE_TTL_SEC = 300
+CACHE_TTL_SEC = 600
+SEARCH_TIMEOUT_SEC = 12.0
+_ytdl_executor = concurrent.futures.ThreadPoolExecutor(max_workers=3, thread_name_prefix="ytdl")
 
 # Improved YouTube DL options for better audio stability
 def _node_runtime_path() -> Optional[str]:
@@ -170,8 +173,40 @@ def normalize_language(lang: Optional[str]) -> str:
     code = (lang or "en").strip().lower().split("-")[0]
     return code if code in LANGUAGE_DISCOVERY else "en"
 
-def youtube_thumbnail(video_id: str) -> str:
-    return f"https://i.ytimg.com/vi/{video_id}/hqdefault.jpg"
+def youtube_thumbnail(video_id: str, small: bool = False) -> str:
+    size = "mqdefault" if small else "hqdefault"
+    return f"https://i.ytimg.com/vi/{video_id}/{size}.jpg"
+
+def _fallback_song(video_id: str, title: str, artist: str = "YouTube") -> dict:
+    return {
+        "id": video_id,
+        "video_id": video_id,
+        "title": title,
+        "duration": 0,
+        "thumbnail": youtube_thumbnail(video_id, small=True),
+        "artist": artist,
+        "source": "youtube",
+    }
+
+# Instant playlist when yt-dlp is slow or offline (Telugu-first)
+FALLBACK_PLAYLISTS: Dict[str, list] = {
+    "te": [
+        _fallback_song("wUOYgnxvIlo", "Tovayo", "Tracy Melon"),
+        _fallback_song("aWkPBCF8rFU", "Beauty And A Beat", "Justin Bieber"),
+        _fallback_song("TJrFh_EkYkM", "Dance Samawaah", "Colloblue"),
+        _fallback_song("l5r8xViCg_M", "Since Day One", "Skusta Clee"),
+        _fallback_song("kJQP7kiw5Fk", "Despacito", "Luis Fonsi"),
+        _fallback_song("RgKAFK5djSk", "See You Again", "Wiz Khalifa"),
+        _fallback_song("JGwWNGJdvx8", "Shape of You", "Ed Sheeran"),
+        _fallback_song("OPf0YbXqDm0", "Uptown Funk", "Mark Ronson"),
+    ],
+    "en": [
+        _fallback_song("kJQP7kiw5Fk", "Despacito", "Luis Fonsi"),
+        _fallback_song("JGwWNGJdvx8", "Shape of You", "Ed Sheeran"),
+        _fallback_song("RgKAFK5djSk", "See You Again", "Wiz Khalifa"),
+        _fallback_song("OPf0YbXqDm0", "Uptown Funk", "Mark Ronson"),
+    ],
+}
 
 def format_youtube_entry(entry: dict, strict: bool = True) -> Optional[dict]:
     if not entry or not entry.get("id"):
@@ -222,6 +257,24 @@ def search_youtube_entries(query: str, count: int = 15) -> list:
                 entries.append(formatted)
     return entries
 
+async def search_youtube_entries_async(query: str, count: int = 15) -> list:
+    loop = asyncio.get_running_loop()
+    try:
+        return await asyncio.wait_for(
+            loop.run_in_executor(_ytdl_executor, search_youtube_entries, query, count),
+            timeout=SEARCH_TIMEOUT_SEC,
+        )
+    except asyncio.TimeoutError:
+        logger.warning("YouTube search timed out for query=%s", query)
+        return []
+    except Exception:
+        logger.exception("YouTube search failed for query=%s", query)
+        return []
+
+def fallback_results(lang: str, limit: int) -> list:
+    code = lang if lang in FALLBACK_PLAYLISTS else "te"
+    return list(FALLBACK_PLAYLISTS[code][:limit])
+
 # ----------------------------
 # Routes (continued)
 # ----------------------------
@@ -231,13 +284,14 @@ async def health():
         "status": "ok",
         "version": APP_VERSION,
         "playback": "youtube-iframe",
+        "low_bandwidth": True,
         "active_jams": len(active_jams),
         "service": "JamSync",
     })
 
 @app.get("/version")
 async def version():
-    return JSONResponse({"version": APP_VERSION, "playback": "youtube-iframe"})
+    return JSONResponse({"version": APP_VERSION, "playback": "youtube-iframe", "low_bandwidth": True})
 
 # ----------------------------
 # Routes (continued)
@@ -297,13 +351,13 @@ async def create_jam(name: str = Query("Host", min_length=1, max_length=20)):
 async def youtube_search(query: str = Query(..., min_length=1)):
     """Search YouTube for individual songs (metadata only)."""
     try:
-        results = search_youtube_entries(query, count=12)
+        results = await search_youtube_entries_async(query, count=10)
         return JSONResponse({"results": results})
     except Exception:
         logger.exception("YouTube search error")
-        return JSONResponse({"error": "Search failed"}, status_code=500)
+        return JSONResponse({"error": "Search failed", "results": []}, status_code=200)
 
-def collect_language_results(lang_map: dict, code: str, limit: int) -> tuple:
+async def collect_language_results(lang_map: dict, code: str, limit: int) -> tuple:
     if code not in lang_map:
         code = "en"
     label, queries = lang_map[code]
@@ -311,15 +365,19 @@ def collect_language_results(lang_map: dict, code: str, limit: int) -> tuple:
     collected = []
     seen = set()
     for query in queries:
-        for entry in search_youtube_entries(query, count=25):
+        entries = await search_youtube_entries_async(query, count=12)
+        for entry in entries:
             if entry["id"] in seen:
                 continue
             seen.add(entry["id"])
             collected.append(entry)
-            if len(collected) >= limit * 3:
+            if len(collected) >= limit * 2:
                 break
-        if len(collected) >= limit * 3:
+        if len(collected) >= limit * 2:
             break
+    if not collected:
+        fb_code = code if code in FALLBACK_PLAYLISTS else "te"
+        return f"{label} (quick play)", fallback_results(fb_code, limit)
     random.shuffle(collected)
     return label, collected[:limit]
 
@@ -337,8 +395,11 @@ async def youtube_trending(
     try:
         if code not in TRENDING_QUERIES:
             code = "en"
-        label, results = collect_language_results(TRENDING_QUERIES, code, limit)
-        payload = {"language": code, "language_label": label, "results": results}
+        label, results = await collect_language_results(TRENDING_QUERIES, code, limit)
+        if not results:
+            results = fallback_results(code if code in FALLBACK_PLAYLISTS else "te", limit)
+            label = "Telugu Quick Play" if code == "te" else label
+        payload = {"language": code, "language_label": label, "results": results, "cached": False}
         if results:
             cache_set(cache_key, payload)
         return JSONResponse(payload)
@@ -346,7 +407,13 @@ async def youtube_trending(
         logger.exception("YouTube trending error")
         if cached:
             return JSONResponse(cached)
-        return JSONResponse({"error": "Trending failed", "results": []}, status_code=200)
+        fb = fallback_results(code if code in FALLBACK_PLAYLISTS else "te", limit)
+        return JSONResponse({
+            "language": code,
+            "language_label": "Quick Play (low connection)",
+            "results": fb,
+            "cached": False,
+        })
 
 @app.get("/youtube/discover")
 async def youtube_discover(
@@ -356,7 +423,9 @@ async def youtube_discover(
     """Discover songs for a language — used by Random Play."""
     try:
         code = normalize_language(lang)
-        label, results = collect_language_results(LANGUAGE_DISCOVERY, code, limit)
+        label, results = await collect_language_results(LANGUAGE_DISCOVERY, code, limit)
+        if not results:
+            results = fallback_results(code if code in FALLBACK_PLAYLISTS else "te", limit)
         return JSONResponse({
             "language": code,
             "language_label": label,
@@ -364,7 +433,12 @@ async def youtube_discover(
         })
     except Exception:
         logger.exception("YouTube discover error")
-        return JSONResponse({"error": "Discover failed"}, status_code=500)
+        code = normalize_language(lang)
+        return JSONResponse({
+            "language": code,
+            "language_label": "Quick Play",
+            "results": fallback_results(code if code in FALLBACK_PLAYLISTS else "te", limit),
+        })
 
 @app.get("/youtube/meta/{video_id}")
 async def youtube_meta(video_id: str):
@@ -708,6 +782,10 @@ frontend_html = """
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <meta name="google-site-verification" content="tO7b8L4nGaugCRWpX0o61nv2CyPTbYX6ILEDcQSd6DI" />
     <title>JamSync - Listen Together</title>
+    <link rel="preconnect" href="https://www.youtube.com" crossorigin>
+    <link rel="preconnect" href="https://www.google.com" crossorigin>
+    <link rel="preconnect" href="https://i.ytimg.com" crossorigin>
+    <link rel="dns-prefetch" href="https://www.youtube.com">
     <script src="https://cdnjs.cloudflare.com/ajax/libs/pako/2.1.0/pako.min.js"></script>
     <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;600;700&display=swap" rel="stylesheet">
     <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.0.0-beta3/css/all.min.css">
@@ -1055,7 +1133,7 @@ frontend_html = """
         .reconnecting { animation: pulse 2s infinite; }
         @keyframes pulse { 0%,100% { opacity: 1; } 50% { opacity: 0.5; } }
         .empty-state { text-align: center; color: var(--muted); padding: 2rem 1rem; font-size: 0.875rem; }
-        .hidden { display: none !important; }
+        .network-slow .sync-pill { border-color: #38bdf8; color: #bfdbfe; }
     </style>
     <script src="https://www.youtube.com/iframe_api"></script>
     <script>
@@ -1070,7 +1148,7 @@ frontend_html = """
 <body>
 <div class="app-shell">
     <header class="app-header">
-        <h1>JamSync <span id="app-version" style="font-size:0.65rem;color:#60a5fa;font-weight:400">v3.1.4</span></h1>
+        <h1>JamSync <span id="app-version" style="font-size:0.65rem;color:#60a5fa;font-weight:400">v3.2</span></h1>
         <div class="sync-pill">
             <span id="sync-dot" class="sync-dot"></span>
             <span id="sync-status-text">Offline</span>
@@ -1290,6 +1368,76 @@ frontend_html = """
         let pendingPlayback = null;
         let progressTimer = null;
         let userLanguage = (navigator.language || 'en').split('-')[0];
+        let bufferRetryTimer = null;
+        let playRetryCount = 0;
+
+        const CLIENT_FALLBACK_TELUGU = [
+            { id: 'wUOYgnxvIlo', video_id: 'wUOYgnxvIlo', title: 'Tovayo', artist: 'Tracy Melon' },
+            { id: 'aWkPBCF8rFU', video_id: 'aWkPBCF8rFU', title: 'Beauty And A Beat', artist: 'Justin Bieber' },
+            { id: 'TJrFh_EkYkM', video_id: 'TJrFh_EkYkM', title: 'Dance Samawaah', artist: 'Colloblue' },
+            { id: 'l5r8xViCg_M', video_id: 'l5r8xViCg_M', title: 'Since Day One', artist: 'Skusta Clee' },
+            { id: 'kJQP7kiw5Fk', video_id: 'kJQP7kiw5Fk', title: 'Despacito', artist: 'Luis Fonsi' },
+            { id: 'RgKAFK5djSk', video_id: 'RgKAFK5djSk', title: 'See You Again', artist: 'Wiz Khalifa' },
+        ];
+        const TRENDING_CACHE_KEY = 'jamsync_trending_te_v1';
+
+        function isSlowConnection() {
+            const c = navigator.connection || navigator.mozConnection || navigator.webkitConnection;
+            if (!c) return false;
+            if (c.saveData) return true;
+            return ['slow-2g', '2g', '3g'].includes(c.effectiveType);
+        }
+
+        function getSyncIntervalMs() {
+            return isSlowConnection() ? 5000 : 2500;
+        }
+
+        function getFetchTimeoutMs() {
+            return isSlowConnection() ? 20000 : 12000;
+        }
+
+        function thumbUrl(vid) {
+            const size = isSlowConnection() ? 'mqdefault' : 'hqdefault';
+            return `https://i.ytimg.com/vi/${vid}/${size}.jpg`;
+        }
+
+        function slimSong(song) {
+            if (!song) return song;
+            const vid = song.video_id || (song.id && song.id.startsWith('yt_') ? song.id.slice(3) : song.id);
+            return {
+                id: song.id || `yt_${vid}`,
+                video_id: vid,
+                title: song.title,
+                artist: song.artist,
+                duration: song.duration || 0,
+                source: song.source || 'youtube',
+            };
+        }
+
+        async function fetchJson(url, opts = {}) {
+            const timeoutMs = opts.timeoutMs ?? getFetchTimeoutMs();
+            const retries = opts.retries ?? (isSlowConnection() ? 1 : 2);
+            let lastErr;
+            for (let attempt = 0; attempt <= retries; attempt++) {
+                const controller = new AbortController();
+                const timer = setTimeout(() => controller.abort(), timeoutMs);
+                try {
+                    const res = await fetch(url, { signal: controller.signal });
+                    clearTimeout(timer);
+                    if (!res.ok) throw new Error('HTTP ' + res.status);
+                    return await res.json();
+                } catch (err) {
+                    clearTimeout(timer);
+                    lastErr = err;
+                    if (attempt < retries) await new Promise(r => setTimeout(r, 700 * (attempt + 1)));
+                }
+            }
+            throw lastErr;
+        }
+
+        function applyLowBandwidthMode() {
+            if (isSlowConnection()) document.body.classList.add('network-slow');
+        }
 
         const audioPlayer = {
             currentSong: null,
@@ -1341,6 +1489,8 @@ frontend_html = """
                     modestbranding: 1,
                     rel: 0,
                     playsinline: 1,
+                    iv_load_policy: 3,
+                    enablejsapi: 1,
                     origin: window.location.origin
                 },
                 events: {
@@ -1370,9 +1520,41 @@ frontend_html = """
             }
         }
 
+        function applyLowBandwidthPlayback() {
+            if (!ytPlayer || !ytReady) return;
+            try {
+                if (isSlowConnection() && ytPlayer.setPlaybackQuality) {
+                    ['tiny', 'small', 'medium'].forEach(q => {
+                        try { ytPlayer.setPlaybackQuality(q); } catch (e) {}
+                    });
+                }
+            } catch (e) {}
+        }
+
+        function showBufferingStatus(on) {
+            if (on) {
+                syncStatusText.textContent = 'Buffering…';
+            } else {
+                updateSyncStatus(!!(jamSocket && jamSocket.readyState === WebSocket.OPEN));
+            }
+        }
+
         function onYTStateChange(event) {
+            if (event.data === YT.PlayerState.BUFFERING) {
+                showBufferingStatus(true);
+                showLoadingIndicator(true);
+                clearTimeout(bufferRetryTimer);
+                bufferRetryTimer = setTimeout(() => {
+                    if (ytPlayer && ytReady) ytPlayer.playVideo();
+                }, 3500);
+            } else {
+                showBufferingStatus(false);
+            }
             if (event.data === YT.PlayerState.PLAYING) {
                 isPlaying = true;
+                playRetryCount = 0;
+                showLoadingIndicator(false);
+                applyLowBandwidthPlayback();
                 playPauseIcon.classList.remove('fa-play');
                 playPauseIcon.classList.add('fa-pause');
                 startProgressTimer();
@@ -1383,11 +1565,25 @@ frontend_html = """
             } else if (event.data === YT.PlayerState.ENDED) {
                 isPlaying = false;
                 handleTrackEnded();
+            } else if (event.data === YT.PlayerState.CUED) {
+                applyLowBandwidthPlayback();
             }
         }
 
         function onYTError(event) {
             console.warn('YouTube player error', event && event.data);
+            showLoadingIndicator(false);
+            playRetryCount += 1;
+            if (playRetryCount <= 2 && audioPlayer.currentSong) {
+                showToast('Slow connection — retrying audio…');
+                const vid = getVideoIdFromSong(audioPlayer.currentSong);
+                setTimeout(() => {
+                    if (ytPlayer && ytReady && vid) {
+                        ytPlayer.loadVideoById({ videoId: vid, startSeconds: audioPlayer.currentTime || 0 });
+                    }
+                }, 1200);
+                return;
+            }
             showToast('Cannot play this video. Trying next...');
             if (autoplayEnabled) setTimeout(() => isRotationMode ? playNextAndRotate() : playNextSong(), 800);
         }
@@ -1446,7 +1642,7 @@ frontend_html = """
                 video_id: id,
                 title: item.title || 'Unknown Title',
                 artist: item.artist || item.uploader || 'YouTube',
-                thumbnail: item.thumbnail || `https://i.ytimg.com/vi/${id}/hqdefault.jpg`,
+                thumbnail: item.thumbnail || thumbUrl(id),
                 duration: item.duration || 0,
                 source: 'youtube'
             };
@@ -1479,7 +1675,7 @@ frontend_html = """
             audioPlayer.currentSong = song;
             trackTitle.textContent = song.title;
             artistName.textContent = song.artist || 'YouTube';
-            albumArt.src = song.thumbnail || `https://i.ytimg.com/vi/${song.video_id}/hqdefault.jpg`;
+            albumArt.src = song.thumbnail || thumbUrl(song.video_id);
             document.querySelectorAll('.playlist-item').forEach(item => item.classList.remove('current-song'));
             const currentPlaylistItem = document.querySelector(`[data-song-id="${song.id}"]`);
             if (currentPlaylistItem) {
@@ -1512,6 +1708,7 @@ frontend_html = """
                     playPauseIcon.classList.remove('fa-pause');
                     playPauseIcon.classList.add('fa-play');
                 }
+                setTimeout(applyLowBandwidthPlayback, 400);
             } catch (e) {
                 console.error('loadVideoById failed', e);
                 throw e;
@@ -1531,14 +1728,13 @@ frontend_html = """
                 currentSongIndex = playlistIndex !== -1 ? playlistIndex : currentSongIndex;
 
                 if (jamId && jamSocket && jamSocket.readyState === WebSocket.OPEN) {
-                    jamSocket.send(JSON.stringify({ type: "song_change", song: normalized }));
+                    jamSocket.send(JSON.stringify({ type: "song_change", song: slimSong(normalized) }));
                 }
                 switchTab('player');
             } catch (error) {
                 console.error("Failed to play song:", error);
-                showToast('Failed to play: ' + error.message);
-            } finally {
                 showLoadingIndicator(false);
+                showToast('Failed to play: ' + error.message);
             }
         }
 
@@ -1941,7 +2137,7 @@ frontend_html = """
 
         function syncPlaylistWithServer() {
             if (jamId && jamSocket && jamSocket.readyState === WebSocket.OPEN) {
-                jamSocket.send(JSON.stringify({ type: 'playlist_update', playlist: currentPlaylist }));
+                jamSocket.send(JSON.stringify({ type: 'playlist_update', playlist: currentPlaylist.map(slimSong) }));
             }
         }
 
@@ -1963,7 +2159,7 @@ frontend_html = """
                 const indexHtml = showIndex ? `<span class="queue-index">${idx + 1}</span>` : '';
                 li.innerHTML = `
                     ${indexHtml}
-                    <img src="${song.thumbnail || 'https://i.ytimg.com/vi/' + song.video_id + '/hqdefault.jpg'}" alt="">
+                    <img src="${song.thumbnail || thumbUrl(song.video_id)}" alt="">
                     <div class="meta">
                         <p>${song.title}</p>
                         <span>${song.artist || 'YouTube'}</span>
@@ -2042,10 +2238,15 @@ frontend_html = """
             try {
                 showLoadingIndicator(true);
                 const lang = detectUserLanguage();
-                const response = await fetch(`/youtube/discover?lang=${encodeURIComponent(lang)}&limit=12`);
-                if (!response.ok) throw new Error('Could not load songs for your language');
-                const data = await response.json();
-                if (!data.results || !data.results.length) throw new Error('No songs found');
+                let data;
+                try {
+                    data = await fetchJson(`/youtube/discover?lang=${encodeURIComponent(lang)}&limit=10`);
+                } catch (e) {
+                    data = { results: CLIENT_FALLBACK_TELUGU, language_label: 'Quick Play' };
+                }
+                if (!data.results || !data.results.length) {
+                    data.results = CLIENT_FALLBACK_TELUGU;
+                }
 
                 isRotationMode = true;
                 autoplayEnabled = true;
@@ -2075,8 +2276,7 @@ frontend_html = """
 
             try {
                 const lang = detectUserLanguage();
-                const response = await fetch(`/youtube/discover?lang=${encodeURIComponent(lang)}&limit=5`);
-                const data = await response.json();
+                const data = await fetchJson(`/youtube/discover?lang=${encodeURIComponent(lang)}&limit=5`, { retries: 0 });
                 const existing = new Set(currentPlaylist.map(s => s.video_id));
                 for (const item of (data.results || [])) {
                     if (!existing.has(item.id)) {
@@ -2125,45 +2325,72 @@ frontend_html = """
             if (confirm('Clear entire queue?')) clearPlaylist();
         }
 
+        function loadTrendingFromCache() {
+            try {
+                const raw = localStorage.getItem(TRENDING_CACHE_KEY);
+                if (!raw) return null;
+                const parsed = JSON.parse(raw);
+                return Array.isArray(parsed) && parsed.length ? parsed : null;
+            } catch (e) {
+                return null;
+            }
+        }
+
+        function saveTrendingCache(results) {
+            try {
+                localStorage.setItem(TRENDING_CACHE_KEY, JSON.stringify(results));
+            } catch (e) {}
+        }
+
+        function renderTrendingResults(results) {
+            trendingGrid.innerHTML = '';
+            results.forEach(item => {
+                const row = document.createElement('div');
+                row.className = 'playlist-item';
+                const vid = item.id || item.video_id;
+                row.innerHTML = `
+                    <img src="${item.thumbnail || thumbUrl(vid)}" alt="" loading="lazy">
+                    <div class="meta">
+                        <p>${item.title || 'Unknown'}</p>
+                        <span>${item.artist || 'YouTube'}</span>
+                    </div>
+                    <span class="play-hint"><i class="fas fa-play-circle"></i></span>
+                `;
+                row.addEventListener('click', async () => {
+                    const song = buildYouTubeSong(item, vid);
+                    addSongToPlaylist(song);
+                    currentSongIndex = currentPlaylist.length - 1;
+                    await playSong(song);
+                    switchTab('player');
+                });
+                trendingGrid.appendChild(row);
+            });
+        }
+
         async function loadTrending() {
             const lang = TRENDING_LANGUAGE;
             updateLanguageBadge(lang);
-            trendingGrid.innerHTML = '<div class="skeleton" style="height:56px"></div><div class="skeleton" style="height:56px"></div><div class="skeleton" style="height:56px"></div><div class="skeleton" style="height:56px"></div>';
+            const cached = loadTrendingFromCache();
+            if (cached) {
+                renderTrendingResults(cached);
+            } else {
+                trendingGrid.innerHTML = '<div class="skeleton" style="height:56px"></div><div class="skeleton" style="height:56px"></div><div class="skeleton" style="height:56px"></div>';
+            }
             try {
-                const controller = new AbortController();
-                const timer = setTimeout(() => controller.abort(), 45000);
-                const res = await fetch(`/youtube/trending?lang=${encodeURIComponent(lang)}&limit=15`, { signal: controller.signal });
-                clearTimeout(timer);
-                const data = await res.json();
-                trendingGrid.innerHTML = '';
-                if (!data.results || !data.results.length) {
-                    trendingGrid.innerHTML = '<p class="empty-state">No trending found. Tap Play Random Songs or Search.</p>';
-                    return;
+                const data = await fetchJson(`/youtube/trending?lang=${encodeURIComponent(lang)}&limit=12`);
+                if (data.results && data.results.length) {
+                    saveTrendingCache(data.results);
+                    renderTrendingResults(data.results);
+                } else if (!cached) {
+                    renderTrendingResults(CLIENT_FALLBACK_TELUGU);
+                    showToast('Using quick play list');
                 }
-                data.results.forEach(item => {
-                    const row = document.createElement('div');
-                    row.className = 'playlist-item';
-                    const vid = item.id || item.video_id;
-                    row.innerHTML = `
-                        <img src="${item.thumbnail || `https://i.ytimg.com/vi/${vid}/hqdefault.jpg`}" alt="" loading="lazy">
-                        <div class="meta">
-                            <p>${item.title || 'Unknown'}</p>
-                            <span>${item.artist || 'YouTube'}</span>
-                        </div>
-                        <span class="play-hint"><i class="fas fa-play-circle"></i></span>
-                    `;
-                    row.addEventListener('click', async () => {
-                        const song = buildYouTubeSong(item, vid);
-                        addSongToPlaylist(song);
-                        currentSongIndex = currentPlaylist.length - 1;
-                        await playSong(song);
-                        switchTab('player');
-                    });
-                    trendingGrid.appendChild(row);
-                });
             } catch (e) {
                 console.error('loadTrending', e);
-                trendingGrid.innerHTML = '<p class="empty-state">Trending slow to load. Try Play Random Songs or Search.</p>';
+                if (!cached) {
+                    renderTrendingResults(CLIENT_FALLBACK_TELUGU);
+                    showToast('Slow connection — quick play list loaded');
+                }
             }
         }
         
@@ -2186,9 +2413,8 @@ frontend_html = """
 
         // --- YouTube: search metadata only, playback via IFrame API in browser ---
         async function searchYouTube(query) {
-            const response = await fetch(`/youtube/search?query=${encodeURIComponent(query)}`);
-            if (!response.ok) throw new Error('YouTube search failed');
-            return (await response.json()).results || [];
+            const data = await fetchJson(`/youtube/search?query=${encodeURIComponent(query)}`, { retries: 1 });
+            return data.results || [];
         }
 
         async function playYouTubeAudio(videoId, immediate = false, item = null) {
@@ -2390,6 +2616,7 @@ frontend_html = """
         autoplayToggle.addEventListener('click', toggleAutoplay);
 
         document.addEventListener('DOMContentLoaded', () => {
+            applyLowBandwidthMode();
             bootYouTubePlayer();
             resetPlayerUI();
             renderPlaylist();
@@ -2406,9 +2633,17 @@ frontend_html = """
             const params = new URLSearchParams(window.location.search);
             const jamParam = params.get('jam');
             if (jamParam) joinJamSession(jamParam);
-            
-            // Start interval to send player state updates
-            syncInterval = setInterval(sendPlayerStateUpdate, SYNC_INTERVAL_MS);
+
+            if (syncInterval) clearInterval(syncInterval);
+            syncInterval = setInterval(sendPlayerStateUpdate, getSyncIntervalMs());
+            const net = navigator.connection || navigator.mozConnection || navigator.webkitConnection;
+            if (net && net.addEventListener) {
+                net.addEventListener('change', () => {
+                    applyLowBandwidthMode();
+                    clearInterval(syncInterval);
+                    syncInterval = setInterval(sendPlayerStateUpdate, getSyncIntervalMs());
+                });
+            }
         });
     </script>
 </body>

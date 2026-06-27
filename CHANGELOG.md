@@ -1,5 +1,13 @@
 # Changelog
 
+## 2026-06-27 — v3.2.0 (low internet + audio)
+
+- Cached trending list (localStorage + server fallback playlist)
+- Smaller thumbnails and slim WebSocket payloads on slow networks
+- YouTube player: low quality mode, buffering retry, play error retry
+- Adaptive sync interval (5s on 2G/3G/save-data)
+- Server search timeout with instant Telugu fallback songs
+
 ## 2026-06-27 — v3.1.4
 
 - Blue UI theme across the app
