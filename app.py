@@ -50,7 +50,7 @@ async def serve_ads():
 # ----------------------------
 # Config / State
 # ----------------------------
-APP_VERSION = "3.2.1"
+APP_VERSION = "3.2.2"
 SYNC_THROTTLE_SEC = 2.5  # low-bandwidth sync interval (clients use 5s on slow networks)
 active_jams: Dict[str, Dict] = {}  # in-memory jam sessions
 _api_cache: Dict[str, tuple] = {}  # key -> (expires_at, payload)
@@ -81,7 +81,7 @@ def _base_ydl_opts(flat: bool = False) -> dict:
     return opts
 
 LANGUAGE_DISCOVERY = {
-    "te": ("Telugu", ["telugu songs latest", "telugu hit songs", "tollywood songs"]),
+    "te": ("Telugu", ["telugu song lyrics", "telugu lyrical video", "telugu songs with lyrics"]),
     "hi": ("Hindi", ["hindi songs latest", "bollywood songs", "hindi romantic songs"]),
     "ta": ("Tamil", ["tamil songs latest", "tamil hit songs", "kollywood songs"]),
     "kn": ("Kannada", ["kannada songs latest", "kannada hit songs"]),
@@ -96,7 +96,7 @@ LANGUAGE_DISCOVERY = {
 }
 
 TRENDING_QUERIES = {
-    "te": ("Telugu Trending", ["telugu trending songs", "telugu viral songs", "tollywood trending"]),
+    "te": ("Telugu Trending", ["telugu song lyrics", "telugu lyrical songs", "telugu love song lyrics"]),
     "hi": ("Hindi Trending", ["hindi trending songs", "bollywood trending", "hindi viral songs"]),
     "ta": ("Tamil Trending", ["tamil trending songs", "tamil viral hits"]),
     "kn": ("Kannada Trending", ["kannada trending songs"]),
@@ -111,6 +111,22 @@ TRENDING_QUERIES = {
 }
 
 SKIP_TITLE_KEYWORDS = ("non-stop", "nonstop", "back to back", "hours mix", "hour mix", "8d audio")
+EMBED_BLOCK_HINTS = (
+    "vevo", "t-series", "aditya music", "lahari music", "sony music", "zee music",
+    "tips telugu", "gold telugu", "saregama", "wynk music", "times music", "- topic",
+)
+
+def is_embed_friendly(entry: dict) -> bool:
+    uploader = (entry.get("uploader") or entry.get("channel") or "").lower()
+    title = (entry.get("title") or "").lower()
+    blob = f"{uploader} {title}"
+    if any(h in blob for h in EMBED_BLOCK_HINTS):
+        return False
+    if entry.get("is_live"):
+        return False
+    if "official music video" in title and "lyric" not in title:
+        return False
+    return True
 
 def cache_get(key: str):
     item = _api_cache.get(key)
@@ -188,23 +204,15 @@ def _fallback_song(video_id: str, title: str, artist: str = "YouTube") -> dict:
         "source": "youtube",
     }
 
-# Instant playlist when yt-dlp is slow or offline (Telugu-first)
+# Last-resort IDs (widely embeddable). Prefer lyric search results when online.
 FALLBACK_PLAYLISTS: Dict[str, list] = {
     "te": [
-        _fallback_song("wUOYgnxvIlo", "Tovayo", "Tracy Melon"),
-        _fallback_song("aWkPBCF8rFU", "Beauty And A Beat", "Justin Bieber"),
-        _fallback_song("TJrFh_EkYkM", "Dance Samawaah", "Colloblue"),
-        _fallback_song("l5r8xViCg_M", "Since Day One", "Skusta Clee"),
-        _fallback_song("kJQP7kiw5Fk", "Despacito", "Luis Fonsi"),
-        _fallback_song("RgKAFK5djSk", "See You Again", "Wiz Khalifa"),
-        _fallback_song("JGwWNGJdvx8", "Shape of You", "Ed Sheeran"),
-        _fallback_song("OPf0YbXqDm0", "Uptown Funk", "Mark Ronson"),
+        _fallback_song("9bZkp7q19f0", "Gangnam Style", "PSY"),
+        _fallback_song("dQw4w9WgXcQ", "Never Gonna Give You Up", "Rick Astley"),
     ],
     "en": [
-        _fallback_song("kJQP7kiw5Fk", "Despacito", "Luis Fonsi"),
-        _fallback_song("JGwWNGJdvx8", "Shape of You", "Ed Sheeran"),
-        _fallback_song("RgKAFK5djSk", "See You Again", "Wiz Khalifa"),
-        _fallback_song("OPf0YbXqDm0", "Uptown Funk", "Mark Ronson"),
+        _fallback_song("9bZkp7q19f0", "Gangnam Style", "PSY"),
+        _fallback_song("dQw4w9WgXcQ", "Never Gonna Give You Up", "Rick Astley"),
     ],
 }
 
@@ -217,6 +225,8 @@ def format_youtube_entry(entry: dict, strict: bool = True) -> Optional[dict]:
     duration = entry.get("duration") or 0
     if strict:
         if any(k in lower_title for k in SKIP_TITLE_KEYWORDS):
+            return None
+        if not is_embed_friendly(entry):
             return None
         if duration and (duration < 30 or duration > 1800):
             return None
@@ -274,6 +284,21 @@ async def search_youtube_entries_async(query: str, count: int = 15) -> list:
 def fallback_results(lang: str, limit: int) -> list:
     code = lang if lang in FALLBACK_PLAYLISTS else "te"
     return list(FALLBACK_PLAYLISTS[code][:limit])
+
+async def fallback_results_async(lang: str, limit: int) -> list:
+    lyric_queries = {
+        "te": ["telugu song lyrics", "telugu lyrical video", "telugu songs with lyrics"],
+        "hi": ["hindi song lyrics", "bollywood song lyrics"],
+        "en": ["song lyrics", "lyrical video"],
+    }
+    code = lang if lang in lyric_queries else "te"
+    for query in lyric_queries.get(code, lyric_queries["te"]):
+        entries = await search_youtube_entries_async(query, count=15)
+        friendly = [e for e in entries if is_embed_friendly(e)]
+        if friendly:
+            random.shuffle(friendly)
+            return friendly[:limit]
+    return fallback_results(code, limit)
 
 # ----------------------------
 # Routes (continued)
@@ -377,7 +402,7 @@ async def collect_language_results(lang_map: dict, code: str, limit: int) -> tup
             break
     if not collected:
         fb_code = code if code in FALLBACK_PLAYLISTS else "te"
-        return f"{label} (quick play)", fallback_results(fb_code, limit)
+        return f"{label} (quick play)", await fallback_results_async(fb_code, limit)
     random.shuffle(collected)
     return label, collected[:limit]
 
@@ -397,7 +422,7 @@ async def youtube_trending(
             code = "en"
         label, results = await collect_language_results(TRENDING_QUERIES, code, limit)
         if not results:
-            results = fallback_results(code if code in FALLBACK_PLAYLISTS else "te", limit)
+            results = await fallback_results_async(code if code in FALLBACK_PLAYLISTS else "te", limit)
             label = "Telugu Quick Play" if code == "te" else label
         payload = {"language": code, "language_label": label, "results": results, "cached": False}
         if results:
@@ -407,7 +432,7 @@ async def youtube_trending(
         logger.exception("YouTube trending error")
         if cached:
             return JSONResponse(cached)
-        fb = fallback_results(code if code in FALLBACK_PLAYLISTS else "te", limit)
+        fb = await fallback_results_async(code if code in FALLBACK_PLAYLISTS else "te", limit)
         return JSONResponse({
             "language": code,
             "language_label": "Quick Play (low connection)",
@@ -425,7 +450,7 @@ async def youtube_discover(
         code = normalize_language(lang)
         label, results = await collect_language_results(LANGUAGE_DISCOVERY, code, limit)
         if not results:
-            results = fallback_results(code if code in FALLBACK_PLAYLISTS else "te", limit)
+            results = await fallback_results_async(code if code in FALLBACK_PLAYLISTS else "te", limit)
         return JSONResponse({
             "language": code,
             "language_label": label,
@@ -437,7 +462,7 @@ async def youtube_discover(
         return JSONResponse({
             "language": code,
             "language_label": "Quick Play",
-            "results": fallback_results(code if code in FALLBACK_PLAYLISTS else "te", limit),
+            "results": await fallback_results_async(code if code in FALLBACK_PLAYLISTS else "te", limit),
         })
 
 @app.get("/youtube/meta/{video_id}")
@@ -1152,7 +1177,7 @@ frontend_html = """
 <body>
 <div class="app-shell">
     <header class="app-header">
-        <h1>JamSync <span id="app-version" style="font-size:0.65rem;color:#60a5fa;font-weight:400">v3.2.1</span></h1>
+        <h1>JamSync <span id="app-version" style="font-size:0.65rem;color:#60a5fa;font-weight:400">v3.2.2</span></h1>
         <div class="sync-pill">
             <span id="sync-dot" class="sync-dot"></span>
             <span id="sync-status-text">Offline</span>
@@ -1376,17 +1401,17 @@ frontend_html = """
         let wsHasConnectedBefore = false;
         let bufferRetryTimer = null;
         let playRetryCount = 0;
+        let consecutivePlayFailures = 0;
+        let lastLoadedVideoId = null;
+        const failedVideoIds = new Set();
         const SEEK_SYNC_THRESHOLD = 4.0;
+        const MAX_AUTO_SKIP_FAILURES = 4;
 
         const CLIENT_FALLBACK_TELUGU = [
-            { id: 'wUOYgnxvIlo', video_id: 'wUOYgnxvIlo', title: 'Tovayo', artist: 'Tracy Melon' },
-            { id: 'aWkPBCF8rFU', video_id: 'aWkPBCF8rFU', title: 'Beauty And A Beat', artist: 'Justin Bieber' },
-            { id: 'TJrFh_EkYkM', video_id: 'TJrFh_EkYkM', title: 'Dance Samawaah', artist: 'Colloblue' },
-            { id: 'l5r8xViCg_M', video_id: 'l5r8xViCg_M', title: 'Since Day One', artist: 'Skusta Clee' },
-            { id: 'kJQP7kiw5Fk', video_id: 'kJQP7kiw5Fk', title: 'Despacito', artist: 'Luis Fonsi' },
-            { id: 'RgKAFK5djSk', video_id: 'RgKAFK5djSk', title: 'See You Again', artist: 'Wiz Khalifa' },
+            { id: '9bZkp7q19f0', video_id: '9bZkp7q19f0', title: 'Gangnam Style', artist: 'PSY' },
+            { id: 'dQw4w9WgXcQ', video_id: 'dQw4w9WgXcQ', title: 'Never Gonna Give You Up', artist: 'Rick Astley' },
         ];
-        const TRENDING_CACHE_KEY = 'jamsync_trending_te_v1';
+        const TRENDING_CACHE_KEY = 'jamsync_trending_te_v2';
 
         function isSlowConnection() {
             const c = navigator.connection || navigator.mozConnection || navigator.webkitConnection;
@@ -1517,6 +1542,7 @@ frontend_html = """
             if (ytPlayer) return;
             if (!document.getElementById('youtube-player')) return;
             ytPlayer = new YT.Player('youtube-player', {
+                host: 'https://www.youtube-nocookie.com',
                 height: '1',
                 width: '1',
                 playerVars: {
@@ -1591,6 +1617,7 @@ frontend_html = """
             if (event.data === YT.PlayerState.PLAYING) {
                 isPlaying = true;
                 playRetryCount = 0;
+                consecutivePlayFailures = 0;
                 showLoadingIndicator(false);
                 applyLowBandwidthPlayback();
                 playPauseIcon.classList.remove('fa-play');
@@ -1608,13 +1635,40 @@ frontend_html = """
             }
         }
 
+        function isEmbedBlockedError(code) {
+            return code === 100 || code === 101 || code === 150;
+        }
+
+        function playNextSkippingFailed() {
+            if (!currentPlaylist.length) return resetPlayerUI();
+            let tried = 0;
+            while (tried < currentPlaylist.length) {
+                currentSongIndex = (currentSongIndex + 1) % currentPlaylist.length;
+                const song = currentPlaylist[currentSongIndex];
+                const vid = getVideoIdFromSong(song);
+                if (vid && !failedVideoIds.has(vid)) {
+                    playSong(song);
+                    return;
+                }
+                tried++;
+            }
+            showToast('No playable songs in queue. Try Search or Paste Link (lyric videos work best).');
+            consecutivePlayFailures = 0;
+            autoplayEnabled = false;
+            autoplayToggle.classList.remove('active');
+        }
+
         function onYTError(event) {
-            console.warn('YouTube player error', event && event.data);
+            const code = event && event.data;
+            console.warn('YouTube player error', code);
             showLoadingIndicator(false);
-            playRetryCount += 1;
-            if (playRetryCount <= 2 && audioPlayer.currentSong) {
+            const vid = getVideoIdFromSong(audioPlayer.currentSong);
+            if (vid) failedVideoIds.add(vid);
+
+            const blocked = isEmbedBlockedError(code);
+            if (!blocked && playRetryCount < 2 && audioPlayer.currentSong) {
+                playRetryCount += 1;
                 showToast('Slow connection — retrying audio…');
-                const vid = getVideoIdFromSong(audioPlayer.currentSong);
                 setTimeout(() => {
                     if (ytPlayer && ytReady && vid) {
                         ytPlayer.loadVideoById({ videoId: vid, startSeconds: audioPlayer.currentTime || 0 });
@@ -1622,8 +1676,27 @@ frontend_html = """
                 }, 1200);
                 return;
             }
-            showToast('Cannot play this video. Trying next...');
-            if (autoplayEnabled) setTimeout(() => isRotationMode ? playNextAndRotate() : playNextSong(), 800);
+
+            playRetryCount = 0;
+            consecutivePlayFailures += 1;
+
+            if (blocked) {
+                showToast('This video blocks in-app playback — skipping');
+            } else {
+                showToast('Playback failed — skipping');
+            }
+
+            if (consecutivePlayFailures >= MAX_AUTO_SKIP_FAILURES) {
+                showToast('Tip: use Search/Paste for lyric videos (not official label uploads)');
+                consecutivePlayFailures = 0;
+                autoplayEnabled = false;
+                autoplayToggle.classList.remove('active');
+                return;
+            }
+
+            if (autoplayEnabled || isRotationMode) {
+                setTimeout(() => isRotationMode ? playNextAndRotate() : playNextSkippingFailed(), 800);
+            }
         }
 
         function startProgressTimer() {
@@ -1727,6 +1800,11 @@ frontend_html = """
             if (!videoId) throw new Error('Missing YouTube video id');
             const normalized = buildYouTubeSong(song, videoId);
             updateNowPlayingUI(normalized);
+
+            if (videoId !== lastLoadedVideoId) {
+                playRetryCount = 0;
+                lastLoadedVideoId = videoId;
+            }
 
             if (!ytReady) {
                 pendingPlayback = { song: normalized, seekTime, autoPlay };
@@ -2300,8 +2378,7 @@ frontend_html = """
         function playNextSong() {
             if (!currentPlaylist.length) { resetPlayerUI(); return; }
             isRotationMode = false;
-            currentSongIndex = (currentSongIndex + 1) % currentPlaylist.length;
-            playSong(currentPlaylist[currentSongIndex]);
+            playNextSkippingFailed();
             renderPlaylist();
         }
 
@@ -2320,10 +2397,7 @@ frontend_html = """
                 }
 
                 isRotationMode = true;
-                autoplayEnabled = true;
-                autoplayToggle.classList.add('active');
-                autoplayToggle.title = 'Autoplay: ON';
-                localStorage.setItem('autoplayEnabled', 'true');
+                localStorage.setItem('autoplayEnabled', 'false');
 
                 currentPlaylist = data.results.map(item => buildYouTubeSong(item, item.id));
                 currentSongIndex = 0;
@@ -2360,22 +2434,42 @@ frontend_html = """
             }
 
             if (!currentPlaylist.length) return resetPlayerUI();
-            currentSongIndex = lastPlayedIndex >= currentPlaylist.length ? 0 : lastPlayedIndex;
+            let idx = lastPlayedIndex >= currentPlaylist.length ? 0 : lastPlayedIndex;
+            let tried = 0;
+            while (tried < currentPlaylist.length) {
+                const vid = getVideoIdFromSong(currentPlaylist[idx]);
+                if (vid && !failedVideoIds.has(vid)) {
+                    currentSongIndex = idx;
+                    break;
+                }
+                idx = (idx + 1) % currentPlaylist.length;
+                tried++;
+            }
+            if (tried >= currentPlaylist.length) {
+                showToast('No more playable songs. Try Search or Paste Link.');
+                return resetPlayerUI();
+            }
             syncPlaylistWithServer();
             await playSong(currentPlaylist[currentSongIndex]);
             renderPlaylist();
         }
 
         function handleTrackEnded() {
-            if (!autoplayEnabled || !currentPlaylist.length) {
+            if (!currentPlaylist.length) {
                 pauseSong();
                 return;
             }
             if (isRotationMode) {
                 playNextAndRotate();
-            } else if (jamId && jamSocket && jamSocket.readyState === WebSocket.OPEN) {
+                return;
+            }
+            if (!autoplayEnabled) {
+                pauseSong();
+                return;
+            }
+            if (jamId && jamSocket && jamSocket.readyState === WebSocket.OPEN) {
                 jamSocket.send(JSON.stringify({ type: 'song_ended' }));
-            } else if (!jamId) {
+            } else {
                 playNextSong();
             }
         }

@@ -1,5 +1,13 @@
 # Changelog
 
+## 2026-06-27 — v3.2.2 (playback errors)
+
+- Filter label/VEVO uploads that block in-app embedding; prefer lyric videos
+- Telugu trending/discover searches target "telugu song lyrics"
+- Stop infinite "Cannot play" loop (max 4 skips, then pause)
+- Embed-blocked videos skip immediately (no useless retries)
+- YouTube privacy-enhanced player (nocookie) for better compatibility
+
 ## 2026-06-27 — v3.2.1 (sync fix)
 
 - Stop echoing sync/song_change back to sender (fixes song restarting from 0)
