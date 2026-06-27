@@ -49,8 +49,9 @@ async def serve_ads():
 # ----------------------------
 # Config / State
 # ----------------------------
-APP_VERSION = "3.1.0"
+APP_VERSION = "3.1.1"
 SYNC_THROTTLE_SEC = 2.5  # low-bandwidth sync interval
+active_jams: Dict[str, Dict] = {}  # in-memory jam sessions
 _api_cache: Dict[str, tuple] = {}  # key -> (expires_at, payload)
 CACHE_TTL_SEC = 300
 

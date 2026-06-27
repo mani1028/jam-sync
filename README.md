@@ -104,6 +104,16 @@ jam-sync/
 
 ## Deployment
 
+### Render (jam1.onrender.com)
+
+**The live demo will keep showing "Failed to get YouTube stream" until you redeploy.**
+
+1. Render dashboard → your web service → **Settings** → Branch = **`main`**
+2. **Manual Deploy** → **Deploy latest commit**
+3. Verify: `bash scripts/verify.sh https://jam1.onrender.com`
+
+Expected: `/version` returns `3.1.0` and the UI shows **JamSync** with bottom tabs (Trending | Player | Queue | Jam), not white "Synq Player" / "Search Songs".
+
 ### Render / Railway / Fly.io
 
 Set the start command:
@@ -111,6 +121,8 @@ Set the start command:
 ```bash
 uvicorn app:app --host 0.0.0.0 --port $PORT
 ```
+
+Or use the included `render.yaml` blueprint (branch `main`, health check `/health`).
 
 ### Production (Gunicorn)
 
@@ -122,8 +134,8 @@ gunicorn -k uvicorn.workers.UvicornWorker -w 2 -b 0.0.0.0:8000 app:app
 **Notes:**
 
 - Jam sessions are stored in memory and reset on server restart.
-- YouTube stream URLs expire; the app re-resolves them via `video_id` when needed.
-- Keep `yt-dlp` updated for reliable YouTube extraction.
+- Playback uses the **YouTube IFrame API in the browser** — there is no `/youtube/stream` endpoint.
+- Keep `yt-dlp` updated for search/trending metadata.
 
 ## API overview
 
@@ -134,19 +146,18 @@ gunicorn -k uvicorn.workers.UvicornWorker -w 2 -b 0.0.0.0:8000 app:app
 | `GET /youtube/search?query=...` | Search YouTube |
 | `GET /youtube/trending?lang=hi&limit=12` | Trending songs on startup |
 | `GET /youtube/meta/{video_id}` | Video metadata |
-| `GET /health` | Health check |
+| `GET /version` | App version (must be `3.1.0`+) |
+| `GET /youtube/discover?lang=...` | Random language playlist |
 | `WS /ws/jam/{jam_id}?username=...` | Real-time sync |
 
 ## Recent changes
 
-- Removed Netlify-hosted MP3 catalog (269 static songs)
-- YouTube-only playback with `video_id`-based stream resolution
-- Host-only playback controls enforced on server and client
-- Fixed dead “Manage Playlist” button → **Clear Playlist**
-- Fixed guests auto-playing on join
-- Simplified autoplay and next-track logic
+- **v3.1** — YouTube IFrame playback only; removed `/youtube/stream` (fixes stream errors)
+- Removed Netlify-hosted MP3 catalog
+- Mobile-first UI with trending on startup
+- Everyone in a jam can control playback
 
-See [ROADMAP.md](ROADMAP.md) for upcoming work.
+See [CHANGELOG.md](CHANGELOG.md) and [ROADMAP.md](ROADMAP.md).
 
 ## Contributing
 

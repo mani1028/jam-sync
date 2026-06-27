@@ -1,5 +1,10 @@
 # Changelog
 
+## 2026-06-27 — v3.1.1 (hotfix)
+
+- **Restored** `active_jams` in-memory store (accidentally removed in v3.1.0 — broke `/health` and jam rooms)
+- Added `scripts/verify.sh` to confirm you are not running old Synq/stream code
+
 ## 2026-06-27 — v3.1.0 (YouTube IFrame only — no server stream)
 
 - **Removed** `/youtube/stream` — playback uses YouTube IFrame API in browser only
