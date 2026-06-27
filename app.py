@@ -49,7 +49,7 @@ async def serve_ads():
 # ----------------------------
 # Config / State
 # ----------------------------
-APP_VERSION = "3.1.2"
+APP_VERSION = "3.1.3"
 SYNC_THROTTLE_SEC = 2.5  # low-bandwidth sync interval
 active_jams: Dict[str, Dict] = {}  # in-memory jam sessions
 _api_cache: Dict[str, tuple] = {}  # key -> (expires_at, payload)
@@ -1027,7 +1027,7 @@ frontend_html = """
 <body>
 <div class="app-shell">
     <header class="app-header">
-        <h1>JamSync <span id="app-version" style="font-size:0.65rem;color:#6b7280;font-weight:400">v3.1.2</span></h1>
+        <h1>JamSync <span id="app-version" style="font-size:0.65rem;color:#6b7280;font-weight:400">v3.1.3</span></h1>
         <div class="sync-pill">
             <span id="sync-dot" class="sync-dot"></span>
             <span id="sync-status-text">Offline</span>
@@ -1037,8 +1037,8 @@ frontend_html = """
     <main class="app-main">
         <section id="tab-home" class="tab-panel active">
             <h2 class="section-title">
-                <span>Trending Playlist</span>
-                <span id="language-badge" class="lang-badge">EN</span>
+                <span>Telugu Trending</span>
+                <span id="language-badge" class="lang-badge">TE</span>
             </h2>
             <p style="font-size:0.75rem;color:var(--muted);margin:-0.35rem 0 0.75rem">Tap any song to play instantly</p>
             <div id="trending-grid" class="trending-list">
@@ -1360,13 +1360,16 @@ frontend_html = """
             setTimeout(() => toast.remove(), 3500);
         }
 
+        const TRENDING_LANGUAGE = 'te';
+
         function detectUserLanguage() {
             return (navigator.language || 'en').split('-')[0].toLowerCase();
         }
 
-        function updateLanguageBadge() {
-            userLanguage = detectUserLanguage();
-            languageBadge.textContent = userLanguage.toUpperCase();
+        function updateLanguageBadge(lang) {
+            const code = (lang || TRENDING_LANGUAGE).toLowerCase();
+            userLanguage = code;
+            languageBadge.textContent = code.toUpperCase();
         }
 
         // --- YouTube helpers ---
@@ -2070,8 +2073,8 @@ frontend_html = """
         }
 
         async function loadTrending() {
-            const lang = detectUserLanguage();
-            updateLanguageBadge();
+            const lang = TRENDING_LANGUAGE;
+            updateLanguageBadge(lang);
             trendingGrid.innerHTML = '<div class="skeleton" style="height:56px"></div><div class="skeleton" style="height:56px"></div><div class="skeleton" style="height:56px"></div><div class="skeleton" style="height:56px"></div>';
             try {
                 const controller = new AbortController();

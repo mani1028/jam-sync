@@ -1,5 +1,9 @@
 # Changelog
 
+## 2026-06-27 — v3.1.3
+
+- Trending tab always loads **Telugu** songs (`lang=te`)
+
 ## 2026-06-27 — v3.1.2 (UI + jam hotfix)
 
 - **Trending tab** — scrollable playlist list; tap any row to play
