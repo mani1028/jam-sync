@@ -25,23 +25,52 @@
 - **Live chat** — simple in-room messaging
 - **Lightweight** — single Python file, no database, no build step
 
-## Quick start
+## Quick start (Mac / Linux)
 
-### Prerequisites
-
-- Python 3.9+
-- `ffmpeg` recommended (helps yt-dlp pick stable audio streams)
-
-### Install and run
+### 1. Get the code (branch is `main`, not `dev`)
 
 ```bash
 git clone https://github.com/mani1028/jam-sync.git
 cd jam-sync
-pip install -r requirements.txt
-uvicorn app:app --reload --host 0.0.0.0 --port 8000
+git pull origin main
 ```
 
-Open [http://localhost:8000](http://localhost:8000).
+### 2. One-command run (recommended)
+
+```bash
+bash scripts/run.sh
+```
+
+This creates `.venv`, installs `yt-dlp` + FastAPI, and starts the server.
+
+### 3. Manual setup (if you already have a venv)
+
+```bash
+cd jam-sync
+python3 -m venv .venv
+source .venv/bin/activate          # Windows: .venv\Scripts\activate
+pip install --upgrade pip
+pip install -r requirements.txt    # fixes: ModuleNotFoundError: yt_dlp
+python -m uvicorn app:app --reload --host 0.0.0.0 --port 8000
+```
+
+Open [http://localhost:8000](http://localhost:8000)
+
+Verify install: [http://localhost:8000/version](http://localhost:8000/version) → should show `"version": "3.1.0"`
+
+### Common errors
+
+| Error | Fix |
+|-------|-----|
+| `No module named 'yt_dlp'` | Run `pip install -r requirements.txt` inside your venv |
+| `couldn't find remote ref dev` | Use `git pull origin main` (there is no `dev` branch) |
+| `uvicorn: command not found` | Use `python -m uvicorn app:app --reload` |
+| Old UI / stream errors | Run `git pull origin main` and hard-refresh browser |
+
+### Python version
+
+- **Recommended:** Python 3.11 or 3.12
+- Python 3.14 may work; if install fails, use 3.12: `brew install python@3.12`
 
 ### How to use
 
