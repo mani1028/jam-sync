@@ -1,5 +1,12 @@
 # Changelog
 
+## 2026-06-27 — v3.1.0 (YouTube IFrame only — no server stream)
+
+- **Removed** `/youtube/stream` — playback uses YouTube IFrame API in browser only
+- Add/search/trending never call stream extraction (fixes "Failed to get YouTube stream")
+- No-cache headers so Render/browser serves latest UI
+- Check version: https://jam1.onrender.com/version should show `3.1.0`
+
 ## 2026-06-27 — Mobile release (on `main`)
 
 - Mobile-first UI with bottom tabs (Trending, Player, Queue, Jam)

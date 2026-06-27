@@ -49,7 +49,7 @@ async def serve_ads():
 # ----------------------------
 # Config / State
 # ----------------------------
-active_jams: Dict[str, Dict] = {}  # in-memory jam sessions
+APP_VERSION = "3.1.0"
 SYNC_THROTTLE_SEC = 2.5  # low-bandwidth sync interval
 _api_cache: Dict[str, tuple] = {}  # key -> (expires_at, payload)
 CACHE_TTL_SEC = 300
@@ -121,22 +121,7 @@ def cache_get(key: str):
 def cache_set(key: str, payload: dict):
     _api_cache[key] = (time.time() + CACHE_TTL_SEC, payload)
 
-YDL_OPTS = {
-    'format': 'bestaudio/best',
-    'noplaylist': True,
-    'quiet': True,
-    'no_warnings': True,
-    'default_search': 'auto',
-    'source_address': '0.0.0.0',
-    'extract_flat': False,
-    'nocheckcertificate': True,
-    'ignoreerrors': True,
-    'logtostderr': False,
-    'prefer_ffmpeg': True,
-    'geo_bypass': True,
-    'geo_bypass_country': 'US',
-    # Do not force postprocessors in streaming endpoints (we only extract URLs)
-}
+YDL_OPTS = _base_ydl_opts(flat=True)
 
 # ----------------------------
 # Utilities
@@ -243,9 +228,15 @@ def search_youtube_entries(query: str, count: int = 15) -> list:
 async def health():
     return JSONResponse({
         "status": "ok",
+        "version": APP_VERSION,
+        "playback": "youtube-iframe",
         "active_jams": len(active_jams),
         "service": "JamSync",
     })
+
+@app.get("/version")
+async def version():
+    return JSONResponse({"version": APP_VERSION, "playback": "youtube-iframe"})
 
 # ----------------------------
 # Routes (continued)
@@ -256,7 +247,15 @@ async def favicon():
 
 @app.get("/", response_class=HTMLResponse)
 async def index():
-    return HTMLResponse(content=frontend_html, status_code=200)
+    return HTMLResponse(
+        content=frontend_html,
+        status_code=200,
+        headers={
+            "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
+            "Pragma": "no-cache",
+            "X-JamSync-Version": APP_VERSION,
+        },
+    )
 
 @app.get("/get-jam-playlist/{jam_id}")
 async def get_jam_playlist(jam_id: str):
@@ -401,113 +400,7 @@ async def youtube_meta(video_id: str):
     })
 
 # ----------------------------
-# YouTube streaming endpoint (robust)
-# ----------------------------
-def _pick_best_audio_url(info: dict) -> Optional[str]:
-    """
-    Given yt_dlp extracted info, attempt to find a stable audio-only URL.
-    Preference order:
-      1. info.get('url') (may be direct media URL attached by extractors)
-      2. info.get('requested_formats') (like dash manifest)
-      3. info.get('formats') filtered for audio-only formats (vcodec == 'none')
-      4. any format with acodec != 'none'
-    Returns the URL string or None.
-    """
-    # 1) direct url on info
-    if info.get('url'):
-        return info['url']
-
-    # 2) requested_formats
-    if info.get('requested_formats') and isinstance(info['requested_formats'], list):
-        audio_candidates = [f for f in info['requested_formats'] if f.get('acodec') != 'none']
-        if audio_candidates:
-            # prefer highest abr
-            audio_candidates.sort(key=lambda f: f.get('abr') or f.get('bitrate') or 0, reverse=True)
-            return audio_candidates[0].get('url')
-
-    # 3) formats list
-    if info.get('formats') and isinstance(info['formats'], list):
-        # prefer audio-only formats (no video codec)
-        audio_only = [f for f in info['formats'] if f.get('acodec') != 'none' and (f.get('vcodec') in (None, '', 'none'))]
-        if audio_only:
-            audio_only.sort(key=lambda f: f.get('abr') or f.get('tbr') or 0, reverse=True)
-            return audio_only[0].get('url')
-        # fallback: any format with audio
-        audio_with_video = [f for f in info['formats'] if f.get('acodec') != 'none']
-        if audio_with_video:
-            audio_with_video.sort(key=lambda f: f.get('abr') or f.get('tbr') or 0, reverse=True)
-            return audio_with_video[0].get('url')
-
-    return None
-
-@app.get("/youtube/stream/{video_id}")
-async def youtube_stream(video_id: str):
-    """Get audio-only streaming URL for YouTube video."""
-    # Sanity check for video_id
-    if not video_id or len(video_id.strip()) == 0:
-        raise HTTPException(status_code=400, detail="Missing video id")
-
-    tried_opts = []
-    # Try an ordered list of yt-dlp options to increase chance of success across hosts
-    attempts = [
-        {
-            **_base_ydl_opts(),
-            'format': 'bestaudio[ext=m4a]/bestaudio/best',
-            'extract_flat': False,
-            'nocheckcertificate': True,
-            'prefer_ffmpeg': True,
-            'geo_bypass': True,
-            'geo_bypass_country': 'US',
-        },
-        {**_base_ydl_opts(), **YDL_OPTS},
-    ]
-
-    for ydl_opts in attempts:
-        tried_opts.append(ydl_opts)
-        try:
-            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-                # extract_info sometimes raises; catch and try next options
-                info = ydl.extract_info(f"https://www.youtube.com/watch?v={video_id}", download=False)
-                if not info:
-                    continue
-
-                audio_url = _pick_best_audio_url(info)
-                if not audio_url:
-                    # sometimes yt-dlp stores final urls in 'url' of formats/first format
-                    # as a last-ditch, try the first format entry
-                    if info.get('formats'):
-                        f0 = info['formats'][0]
-                        audio_url = f0.get('url')
-
-                if not audio_url:
-                    continue
-
-                # Append simple cache-busting parameter
-                audio_url = audio_url + (('&' in audio_url or '?' in audio_url) and f'&_={int(time.time())}' or f'?_={int(time.time())}')
-
-                return JSONResponse({
-                    "video_id": video_id,
-                    "url": audio_url,
-                    "title": info.get('title', 'Unknown Title'),
-                    "duration": info.get('duration', 0),
-                    "thumbnail": info.get('thumbnail'),
-                    "artist": info.get('uploader', 'Unknown Artist'),
-                    "source": "youtube"
-                })
-        except yt_dlp.utils.DownloadError:
-            logger.exception("yt_dlp DownloadError while fetching info; will retry with next options.")
-            continue
-        except Exception:
-            logger.exception("Unexpected error while extracting YouTube info; trying fallback options.")
-            continue
-
-    # If we get here, all attempts failed
-    logger.error("All yt-dlp attempts failed for video_id=%s", video_id)
-    raise HTTPException(status_code=500, detail="Failed to get audio stream from YouTube (yt-dlp failed)")
-
-# ----------------------------
 # WebSocket & Jam endpoints
-# (kept largely intact from your original file)
 # ----------------------------
 @app.websocket("/ws/simple-test")
 async def simple_test(websocket: WebSocket):
@@ -814,11 +707,8 @@ frontend_html = """
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <meta name="google-site-verification" content="tO7b8L4nGaugCRWpX0o61nv2CyPTbYX6ILEDcQSd6DI" />
     <title>JamSync - Listen Together</title>
-    <script src="https://cdn.tailwindcss.com"></script>
     <script src="https://cdnjs.cloudflare.com/ajax/libs/pako/2.1.0/pako.min.js"></script>
-    <script async src="https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js?client=ca-pub-8346311897787343"
-     crossorigin="anonymous"></script>
-    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;600;700&display=swap" rel="stylesheet">
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;600;700&display=swap" rel="stylesheet">
     <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.0.0-beta3/css/all.min.css">
     <style>
         :root {
@@ -1151,7 +1041,7 @@ frontend_html = """
 <body>
 <div class="app-shell">
     <header class="app-header">
-        <h1>JamSync</h1>
+        <h1>JamSync <span id="app-version" style="font-size:0.65rem;color:#6b7280;font-weight:400">v3.1</span></h1>
         <div class="sync-pill">
             <span id="sync-dot" class="sync-dot"></span>
             <span id="sync-status-text">Offline</span>
@@ -2237,19 +2127,7 @@ frontend_html = """
             if(jamId) syncPlaylistWithServer();
         }
 
-        // --- YouTube API Functions ---
-        async function fetchVideoMeta(videoId) {
-            const response = await fetch(`/youtube/meta/${videoId}`);
-            if (!response.ok) throw new Error('Video not found');
-            return await response.json();
-        }
-
-        async function discoverSongs(lang, limit = 10) {
-            const response = await fetch(`/youtube/discover?lang=${encodeURIComponent(lang)}&limit=${limit}`);
-            if (!response.ok) throw new Error('Discover failed');
-            return await response.json();
-        }
-
+        // --- YouTube: search metadata only, playback via IFrame API in browser ---
         async function searchYouTube(query) {
             const response = await fetch(`/youtube/search?query=${encodeURIComponent(query)}`);
             if (!response.ok) throw new Error('YouTube search failed');
@@ -2257,30 +2135,14 @@ frontend_html = """
         }
 
         async function playYouTubeAudio(videoId, immediate = false, item = null) {
-            try {
-                showLoadingIndicator(true);
-                let youtubeSong;
-                if (item) {
-                    youtubeSong = buildYouTubeSong(item, videoId);
-                } else {
-                    try {
-                        const meta = await fetchVideoMeta(videoId);
-                        youtubeSong = buildYouTubeSong(meta, videoId);
-                    } catch (e) {
-                        youtubeSong = buildYouTubeSong({ title: 'YouTube Track', artist: 'YouTube' }, videoId);
-                    }
-                }
-                if (immediate) {
-                    addSongToPlaylist(youtubeSong);
-                    currentSongIndex = currentPlaylist.length - 1;
-                    await playSong(youtubeSong);
-                } else {
-                    addSongToPlaylist(youtubeSong);
-                }
-            } catch (error) {
-                showToast('Failed to play: ' + error.message);
-            } finally {
-                showLoadingIndicator(false);
+            const youtubeSong = buildYouTubeSong(item || { title: 'YouTube Track', artist: 'YouTube' }, videoId);
+            if (immediate) {
+                addSongToPlaylist(youtubeSong);
+                currentSongIndex = currentPlaylist.length - 1;
+                await playSong(youtubeSong);
+            } else {
+                addSongToPlaylist(youtubeSong);
+                showToast('Added to queue');
             }
         }
 
@@ -2319,7 +2181,7 @@ frontend_html = """
             if (directVideoId) {
                 unifiedSearchResults.innerHTML = '';
                 const item = { id: directVideoId, video_id: directVideoId, title: 'YouTube Video', artist: 'YouTube', thumbnail: `https://i.ytimg.com/vi/${directVideoId}/hqdefault.jpg` };
-                unifiedSearchResults.appendChild(createSearchResultItem(item, 'youtube'));
+                unifiedSearchResults.appendChild(createSearchResultItem(item));
                 return;
             }
 
@@ -2335,45 +2197,49 @@ frontend_html = """
                 header.className = 'text-sm font-semibold text-gray-700 mb-2';
                 header.textContent = 'YouTube Results';
                 unifiedSearchResults.appendChild(header);
-                youtubeResults.forEach(video => unifiedSearchResults.appendChild(createSearchResultItem(video, 'youtube')));
+                youtubeResults.forEach(video => unifiedSearchResults.appendChild(createSearchResultItem(video)));
             } catch (error) {
                 unifiedSearchResults.innerHTML = '<p class="text-red-500 text-center py-4">Search failed.</p>';
             }
         }
 
-        function createSearchResultItem(item, source) {
+        function createSearchResultItem(item) {
             const resultDiv = document.createElement('div');
             resultDiv.className = 'playlist-item';
             const vid = item.id || item.video_id;
-            resultDiv.innerHTML = `
-                <img src="${item.thumbnail || 'https://i.ytimg.com/vi/' + vid + '/hqdefault.jpg'}" alt="">
-                <div class="meta" style="cursor:pointer">
-                    <p>${item.title}</p>
-                    <span>${item.artist || 'YouTube'}</span>
-                </div>
-                <button class="add-search-result action-btn btn-primary" style="width:auto;padding:0.35rem 0.6rem;font-size:0.7rem">Add</button>
-            `;
-            
-            const addButton = resultDiv.querySelector('.add-search-result');
-            addButton.addEventListener('click', async (e) => {
-                e.stopPropagation();
-                addButton.textContent = 'Adding...';
-                addButton.disabled = true;
 
-                try {
-                    addSongToPlaylist(buildYouTubeSong(item, vid));
-                    addButton.textContent = 'Added';
-                    addButton.disabled = true;
-                } catch (error) {
-                    alert('Failed to add song: ' + error.message);
-                    addButton.textContent = 'Add';
-                    addButton.disabled = false;
-                } finally {
-                    showLoadingIndicator(false);
-                }
+            const img = document.createElement('img');
+            img.src = item.thumbnail || `https://i.ytimg.com/vi/${vid}/hqdefault.jpg`;
+            img.alt = '';
+
+            const meta = document.createElement('div');
+            meta.className = 'meta';
+            meta.style.cursor = 'pointer';
+            const title = document.createElement('p');
+            title.textContent = item.title || 'Unknown';
+            const artist = document.createElement('span');
+            artist.textContent = item.artist || 'YouTube';
+            meta.appendChild(title);
+            meta.appendChild(artist);
+
+            const addButton = document.createElement('button');
+            addButton.className = 'add-search-result action-btn btn-primary';
+            addButton.style.cssText = 'width:auto;padding:0.35rem 0.6rem;font-size:0.7rem';
+            addButton.textContent = 'Add';
+
+            resultDiv.appendChild(img);
+            resultDiv.appendChild(meta);
+            resultDiv.appendChild(addButton);
+
+            addButton.addEventListener('click', (e) => {
+                e.stopPropagation();
+                addSongToPlaylist(buildYouTubeSong(item, vid));
+                addButton.textContent = 'Added';
+                addButton.disabled = true;
+                showToast('Added to queue');
             });
-            
-            resultDiv.querySelector('.meta').addEventListener('click', () => {
+
+            meta.addEventListener('click', () => {
                 playYouTubeAudio(vid, true, item);
                 closeUnifiedSearchModal();
             });
