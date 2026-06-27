@@ -1,108 +1,129 @@
-# JamSync - Real-Time Collaborative Music Player 🎵
+# JamSync — Listen to YouTube Audio Together
 
 [![Python](https://img.shields.io/badge/Python-3.9+-blue.svg)](https://python.org)
-[![FastAPI](https://img.shields.io/badge/FastAPI-0.95+-green.svg)](https://fastapi.tiangolo.com)
-[![WebSocket](https://img.shields.io/badge/WebSocket-Enabled-brightgreen.svg)](https://developer.mozilla.org/en-US/docs/Web/API/WebSockets_API)
+[![FastAPI](https://img.shields.io/badge/FastAPI-0.110+-green.svg)](https://fastapi.tiangolo.com)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
-## 🚀 Live Demo
-Check out JamSync in action: [Live Music Player](https://jam1.onrender.com)
+**JamSync** is a free, open-source, lightweight web app for listening to YouTube audio with friends in real time. One person hosts, everyone else joins via a share link — playback stays in sync.
+
+## Live demo
+
+[https://jam1.onrender.com](https://jam1.onrender.com)
 
 ![App Screenshot](Screenshot.jpeg)
 
-## ✨ Features
+## Features
 
-- **Real-time sync** - Perfectly synchronized playback for all participants
-- **Host control** - One host manages playback for everyone
-- **Shared playlist** - Collaborative song queue management
-- **Live chat** - Built-in messaging during sessions
-- **Responsive UI** - Works on desktop and mobile devices
+- **YouTube audio only** — search, paste a link, or add from results; no external song storage
+- **Real-time sync** — play, pause, seek, and track changes stay aligned across devices
+- **Host control** — only the host can change playback; guests listen along
+- **Shared playlist** — build a queue together (host adds songs)
+- **Jam rooms** — create a session, share a link, listen with friends
+- **Live chat** — simple in-room messaging
+- **Lightweight** — single Python file, no database, no build step
 
-## 🚀 Quick Start
+## Quick start
 
 ### Prerequisites
+
 - Python 3.9+
-- pip package manager
+- `ffmpeg` recommended (helps yt-dlp pick stable audio streams)
 
-### Installation
-1. Clone the repository:
+### Install and run
+
 ```bash
-git clone https://github.com/yourusername/jamsync.git
-cd jamsync
+git clone https://github.com/mani1028/jam-sync.git
+cd jam-sync
+pip install -r requirements.txt
+uvicorn app:app --reload --host 0.0.0.0 --port 8000
 ```
 
-2. Install dependencies:
+Open [http://localhost:8000](http://localhost:8000).
+
+### How to use
+
+1. Click **Add Songs** to search YouTube or paste a link.
+2. Click **Start Jam** to create a room and copy the invite link.
+3. Friends open the link, enter a name, and join.
+4. The host controls playback; everyone hears the same track in sync.
+
+## Tech stack
+
+| Layer | Technology |
+|-------|------------|
+| Backend | Python, FastAPI, WebSockets |
+| Audio source | YouTube via [yt-dlp](https://github.com/yt-dlp/yt-dlp) |
+| Frontend | HTML, Tailwind CSS (CDN), vanilla JavaScript |
+| Real-time | WebSocket + zlib-compressed JSON |
+
+## Project structure
+
+```
+jam-sync/
+├── app.py              # FastAPI server + embedded frontend
+├── requirements.txt    # Python dependencies
+├── README.md           # This file
+├── ROADMAP.md          # Planned improvements
+├── LICENSE             # MIT
+└── Screenshot.jpeg     # App preview
+```
+
+## Deployment
+
+### Render / Railway / Fly.io
+
+Set the start command:
+
 ```bash
-pip install fastapi uvicorn python-multipart
+uvicorn app:app --host 0.0.0.0 --port $PORT
 ```
 
-3. Run the server:
+### Production (Gunicorn)
+
 ```bash
-uvicorn app:app --reload
+pip install gunicorn
+gunicorn -k uvicorn.workers.UvicornWorker -w 2 -b 0.0.0.0:8000 app:app
 ```
 
-4. Access the application at:
-```
-http://localhost:8000
-```
+**Notes:**
 
-## 🛠 Tech Stack
+- Jam sessions are stored in memory and reset on server restart.
+- YouTube stream URLs expire; the app re-resolves them via `video_id` when needed.
+- Keep `yt-dlp` updated for reliable YouTube extraction.
 
-### Frontend
-- HTML5, CSS3, JavaScript
-- Tailwind CSS
-- Font Awesome icons
-- Pako.js for compression
+## API overview
 
-### Backend
-- Python 3.9+
-- FastAPI framework
-- WebSockets with zlib compression
-- Uvicorn ASGI server
+| Endpoint | Description |
+|----------|-------------|
+| `GET /` | Web UI |
+| `GET /create-jam?name=Host` | Create a jam room |
+| `GET /youtube/search?query=...` | Search YouTube |
+| `GET /youtube/stream/{video_id}` | Resolve audio stream URL |
+| `WS /ws/jam/{jam_id}?username=...` | Real-time sync |
 
-## 📂 Project Structure
+## Recent changes
 
-```
-jamsync/
-├── app.py                    # Main application file
-├── hosted_songs_manifest.json # Default song database
-├── README.md                 # This file
-└── static/                   # Static assets (optional)
-```
+- Removed Netlify-hosted MP3 catalog (269 static songs)
+- YouTube-only playback with `video_id`-based stream resolution
+- Host-only playback controls enforced on server and client
+- Fixed dead “Manage Playlist” button → **Clear Playlist**
+- Fixed guests auto-playing on join
+- Simplified autoplay and next-track logic
 
-## 🌐 Deployment
+See [ROADMAP.md](ROADMAP.md) for upcoming work.
 
-### Production Setup
-1. Install production requirements:
-```bash
-pip install gunicorn uvloop httptools
-```
+## Contributing
 
-2. Run with Gunicorn:
-```bash
-gunicorn -k uvicorn.workers.UvicornWorker -w 4 -b :8000 app:app
-```
+1. Fork the repo
+2. Create a branch (`git checkout -b feature/my-change`)
+3. Commit and push
+4. Open a pull request
 
-### Recommended Production Environment
-- Nginx reverse proxy
-- SSL/TLS encryption
-- Proper user authentication
-- Process manager (systemd/supervisor)
+## License
 
-## 🤝 Contributing
+MIT — see [LICENSE](LICENSE).
 
-We welcome contributions! Here's how:
+## Contact
 
-1. Fork the repository
-2. Create a new branch (`git checkout -b feature/AmazingFeature`)
-3. Commit your changes (`git commit -m 'Add some AmazingFeature'`)
-4. Push to the branch (`git push origin feature/AmazingFeature`)
-5. Open a Pull Request
-
-## 📜 License
-
-Distributed under the MIT License. See `LICENSE` for more information.
-
-## 📧 Contact
-
-Your Name - chelamalla.manikanta28@gmail.com  
-Project Link: [https://github.com/mani1028/audio](https://github.com/mani1028/audio)
+Mani Kanta — chelamalla.manikanta28@gmail.com  
+Project: [https://github.com/mani1028/jam-sync](https://github.com/mani1028/jam-sync)

@@ -7,7 +7,6 @@ import zlib
 import logging
 import asyncio
 from datetime import datetime
-from pathlib import Path
 from typing import Dict, Optional
 
 import yt_dlp
@@ -29,7 +28,7 @@ async def lifespan(app: FastAPI):
     yield
     # Shutdown would go here
 
-app = FastAPI(title="Synq Music Player", lifespan=lifespan)
+app = FastAPI(title="JamSync", lifespan=lifespan)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -48,8 +47,10 @@ async def serve_ads():
 # ----------------------------
 # Config / State
 # ----------------------------
-MANIFEST_FILE = "hosted_songs_manifest.json"
 active_jams: Dict[str, Dict] = {}  # in-memory jam sessions
+HOST_ONLY_MESSAGE_TYPES = frozenset({
+    "player_state_update", "song_change", "playlist_update", "seek", "song_ended", "host_init"
+})
 
 # Improved YouTube DL options for better audio stability
 YDL_OPTS = {
@@ -72,29 +73,25 @@ YDL_OPTS = {
 # ----------------------------
 # Utilities
 # ----------------------------
-def load_songs():
+def extract_video_id(value: str) -> Optional[str]:
+    """Extract a YouTube video id from a URL or bare id string."""
+    if not value:
+        return None
+    value = value.strip()
+    if len(value) == 11 and all(c.isalnum() or c in "-_" for c in value):
+        return value
     try:
-        manifest_path = os.environ.get("SONG_MANIFEST", MANIFEST_FILE)
-        with open(manifest_path, "r", encoding="utf-8") as f:
-            songs = json.load(f)
-        validated = []
-        for s in songs:
-            if not isinstance(s, dict):
-                continue
-            if not s.get("id") or not s.get("url"):
-                continue
-            s.setdefault("title", "Unknown Title")
-            s.setdefault("artist", "Unknown Artist")
-            s.setdefault("thumbnail", "https://placehold.co/128x128/CCCCCC/FFFFFF?text=MP3")
-            s.setdefault("duration", 0)
-            validated.append(s)
-        return validated
-    except FileNotFoundError:
-        logger.warning(f"Manifest file {MANIFEST_FILE} not found")
-        return []
+        from urllib.parse import parse_qs, urlparse
+        parsed = urlparse(value)
+        host = (parsed.hostname or "").lower().replace("www.", "")
+        if host in ("youtube.com", "m.youtube.com", "music.youtube.com"):
+            vid = parse_qs(parsed.query).get("v", [None])[0]
+            return vid if vid else None
+        if host == "youtu.be" and parsed.path:
+            return parsed.path.lstrip("/").split("/")[0] or None
     except Exception:
-        logger.exception("Failed to load songs manifest")
-        return []
+        return None
+    return None
 
 async def send_compressed(ws: WebSocket, data: dict):
     """Send compressed JSON (clients use pako to decompress)."""
@@ -126,11 +123,6 @@ async def favicon():
 async def index():
     return HTMLResponse(content=frontend_html, status_code=200)
 
-@app.get("/get-songs")
-async def get_songs():
-    songs = load_songs()
-    return JSONResponse(content=songs, status_code=200)
-
 @app.get("/get-jam-playlist/{jam_id}")
 async def get_jam_playlist(jam_id: str):
     jam = active_jams.get(jam_id)
@@ -146,21 +138,6 @@ async def get_jam_playlist(jam_id: str):
         "guests": [{"name": g["name"], "join_time": g["join_time"]} for g in jam.get("guests", [])],
         "created_at": jam.get("created_at")
     })
-
-@app.get("/load-audio")
-async def load_audio(path: str):
-    # If an absolute URL is provided, return it for client to use.
-    if path.startswith(("http://", "https://")):
-        return JSONResponse({"url": path})
-    
-    # Prevent directory traversal: disallow .. or absolute paths
-    if ".." in path or path.startswith("/") or path.startswith("~"):
-        raise HTTPException(status_code=400, detail="Invalid path")
-    
-    p = Path(path)
-    if p.exists() and p.is_file():
-        return FileResponse(p)
-    return JSONResponse({"error": "File not found"}, status_code=404)
 
 @app.get("/create-jam")
 async def create_jam(name: str = Query("Host", min_length=1, max_length=20)):
@@ -305,6 +282,7 @@ async def youtube_stream(video_id: str):
                 audio_url = audio_url + (('&' in audio_url or '?' in audio_url) and f'&_={int(time.time())}' or f'?_={int(time.time())}')
 
                 return JSONResponse({
+                    "video_id": video_id,
                     "url": audio_url,
                     "title": info.get('title', 'Unknown Title'),
                     "duration": info.get('duration', 0),
@@ -406,7 +384,10 @@ async def websocket_jam_endpoint(websocket: WebSocket, jam_id: str):
 
             typ = data.get("type")
 
-            # --- handle messages (kept as in your original logic) ---
+            if typ in HOST_ONLY_MESSAGE_TYPES and not is_host:
+                continue
+
+            # --- handle messages ---
             if typ == "player_state_update":
                 nowt = time.time()
                 if nowt - jam.get("last_update_time", 0) < 0.05:
@@ -456,31 +437,23 @@ async def websocket_jam_endpoint(websocket: WebSocket, jam_id: str):
             elif typ == "song_ended":
                 if jam.get("playlist"):
                     current = jam.get("current_song")
-                    next_index = 0
-                    try:
-                        idx = next((i for i, s in enumerate(jam["playlist"]) if s.get("id") == (current or {}).get("id")), -1)
-                        if idx != -1:
-                            jam["playlist"].pop(idx)
-                            all_songs = load_songs()
-                            used_ids = {s["id"] for s in jam["playlist"]}
-                            available = [s for s in all_songs if s["id"] not in used_ids]
-                            if available:
-                                import random
-                                new_song = random.choice(available)
-                                jam["playlist"].append(new_song)
-                            next_index = idx % len(jam["playlist"]) if jam["playlist"] else 0
-                    except Exception:
-                        next_index = 0
+                    current_id = (current or {}).get("id")
+                    idx = next((i for i, s in enumerate(jam["playlist"]) if s.get("id") == current_id), -1)
+                    if idx != -1 and len(jam["playlist"]) > 1:
+                        next_song = jam["playlist"][(idx + 1) % len(jam["playlist"])]
+                    elif jam["playlist"]:
+                        next_song = jam["playlist"][0]
+                    else:
+                        next_song = None
 
-                    if jam["playlist"]:
-                        next_song = jam["playlist"][next_index]
+                    if next_song:
                         jam["current_song"] = next_song
                         jam["is_playing"] = True
                         jam["position"] = 0.0
                         await broadcast_to_all(jam_id, {
                             "type": "song_change",
                             "song": jam["current_song"],
-                            "is_playing": jam["is_playing"],
+                            "is_playing": True,
                             "position": 0.0
                         })
                     else:
@@ -493,6 +466,16 @@ async def websocket_jam_endpoint(websocket: WebSocket, jam_id: str):
                             "is_playing": False,
                             "position": 0.0
                         })
+                else:
+                    jam["current_song"] = None
+                    jam["is_playing"] = False
+                    jam["position"] = 0.0
+                    await broadcast_to_all(jam_id, {
+                        "type": "song_change",
+                        "song": None,
+                        "is_playing": False,
+                        "position": 0.0
+                    })
 
             elif typ == "sync_request":
                 await send_compressed(websocket, {
@@ -639,7 +622,7 @@ frontend_html = """
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <meta name="google-site-verification" content="tO7b8L4nGaugCRWpX0o61nv2CyPTbYX6ILEDcQSd6DI" />
-    <title>Synq Music Player</title>
+    <title>JamSync - Listen Together</title>
     <script src="https://cdn.tailwindcss.com"></script>
     <script src="https://cdnjs.cloudflare.com/ajax/libs/pako/2.1.0/pako.min.js"></script>
     <script async src="https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js?client=ca-pub-8346311897787343"
@@ -786,7 +769,7 @@ frontend_html = """
 <body class="bg-gradient-to-br from-indigo-50 to-purple-100 min-h-screen flex justify-center items-center p-4 relative">
     <div class="audio-player-card bg-white shadow-xl rounded-2xl p-6 md:p-8 w-full max-w-sm border border-gray-100">
         <h2 class="text-2xl md:text-3xl font-extrabold text-center text-gray-800 mb-6 tracking-tight">
-            Synq Player
+            JamSync
         </h2>
         
         <div id="jam-container" class="mb-6 p-4 bg-gray-50 rounded-lg border border-gray-200">
@@ -892,8 +875,8 @@ frontend_html = """
         </div>
         
         <div class="flex justify-center mt-6">
-            <button id="play-random-hosted-songs-button" class="px-4 py-2 bg-purple-600 text-white rounded-lg shadow hover:bg-purple-700 transition-colors duration-200 text-sm">
-                <i class="fas fa-random mr-2"></i>Play Random Songs
+            <button id="paste-youtube-button" class="px-4 py-2 bg-red-600 text-white rounded-lg shadow hover:bg-red-700 transition-colors duration-200 text-sm">
+                <i class="fab fa-youtube mr-2"></i>Paste YouTube Link
             </button>
         </div>
     </div>
@@ -907,7 +890,7 @@ frontend_html = """
                 <i class="fas fa-plus mr-2"></i>Add Songs
             </button>
             <button id="manage-playlist-button" class="px-4 py-2 bg-gray-200 text-gray-700 rounded-lg shadow hover:bg-gray-300 transition-colors duration-200 text-sm">
-                <i class="fas fa-edit mr-2"></i>Manage Playlist
+                <i class="fas fa-trash mr-2"></i>Clear Playlist
             </button>
         </div>
         <ul id="playlist-container" class="space-y-3 max-h-80 overflow-y-auto pr-2 mt-6 border-t border-gray-200 pt-6">
@@ -925,7 +908,7 @@ frontend_html = """
             
             <div class="mb-4">
                 <div class="flex space-x-2">
-                    <input type="text" id="unified-search-input" placeholder="Search for songs or YouTube videos..." 
+                    <input type="text" id="unified-search-input" placeholder="Search YouTube or paste a link..." 
                            class="flex-grow px-3 py-2 border border-gray-300 rounded-md focus:ring-indigo-500 focus:border-indigo-500">
                     <button id="unified-search-button" class="px-4 py-2 bg-indigo-600 text-white rounded-md hover:bg-indigo-700 transition-colors duration-200">
                         <i class="fas fa-search"></i>
@@ -964,7 +947,7 @@ frontend_html = """
         const rewindButton = document.getElementById('rewind-button');
         const forwardButton = document.getElementById('forward-button');
         const autoplayToggle = document.getElementById('autoplay-toggle');
-        const playRandomHostedSongsButton = document.getElementById('play-random-hosted-songs-button');
+        const pasteYoutubeButton = document.getElementById('paste-youtube-button');
         const showAddOptionsButton = document.getElementById('show-add-options-button');
         const managePlaylistButton = document.getElementById('manage-playlist-button');
         
@@ -1000,11 +983,9 @@ frontend_html = """
         let currentPlaylist = [];
         let currentSongIndex = -1;
         let isPlaying = false;
-        let hostedSongs = [];
         let jamSocket = null;
         let isHost = false;
         let jamId = null;
-        let lastSyncTime = 0;
         let syncInterval;
         let heartbeatInterval;
         let reconnectAttempts = 0;
@@ -1012,78 +993,129 @@ frontend_html = """
         let reconnectTimeout = null;
         let username = "Guest";
         let autoplayEnabled = false;
-        let isRotationMode = false; // <-- New state for random rotation mode
-        let isSeeking = false; // Flag to prevent sending seek updates while user is dragging
+        let isSeeking = false;
+        let canControlPlayback = true;
+
+        // --- YouTube helpers ---
+        function extractYouTubeVideoId(input) {
+            const trimmed = (input || '').trim();
+            if (!trimmed) return null;
+            if (/^[a-zA-Z0-9_-]{11}$/.test(trimmed)) return trimmed;
+            try {
+                const url = new URL(trimmed);
+                const host = url.hostname.replace(/^www\\./, '');
+                if (host === 'youtu.be') return url.pathname.slice(1).split('/')[0] || null;
+                if (host.includes('youtube.com')) return url.searchParams.get('v');
+            } catch (e) {}
+            return null;
+        }
+
+        function getVideoIdFromSong(song) {
+            if (!song) return null;
+            if (song.video_id) return song.video_id;
+            if (song.id && song.id.startsWith('yt_')) return song.id.slice(3);
+            return extractYouTubeVideoId(song.url || '');
+        }
+
+        function buildYouTubeSong(streamInfo, videoId) {
+            return {
+                id: `yt_${videoId}`,
+                video_id: videoId,
+                title: streamInfo.title || 'Unknown Title',
+                artist: streamInfo.artist || 'YouTube',
+                thumbnail: streamInfo.thumbnail || 'https://placehold.co/128x128/FF0000/FFFFFF?text=YT',
+                duration: streamInfo.duration || 0,
+                source: 'youtube'
+            };
+        }
+
+        async function resolveSongStream(song) {
+            const videoId = getVideoIdFromSong(song);
+            if (!videoId) throw new Error('Missing YouTube video id');
+            const streamInfo = await getYouTubeStream(videoId);
+            return { ...buildYouTubeSong(streamInfo, videoId), url: streamInfo.url };
+        }
+
+        function updateControlPermissions() {
+            canControlPlayback = !jamId || isHost;
+            const disabled = !canControlPlayback;
+            [playPauseButton, nextButton, rewindButton, forwardButton, progressBar,
+             volumeBar, autoplayToggle, showAddOptionsButton, managePlaylistButton,
+             pasteYoutubeButton].forEach(el => {
+                if (!el) return;
+                el.disabled = disabled;
+                el.classList.toggle('opacity-50', disabled);
+                el.classList.toggle('cursor-not-allowed', disabled);
+            });
+        }
 
         // --- Audio Player Logic ---
-        function playSong(song, seekTime = 0) {
-            if (!song || !song.url) {
-                console.warn("Attempted to play null or invalid song object.");
+        async function playSong(song, seekTime = 0) {
+            if (!song) {
+                console.warn("Attempted to play null song.");
                 return;
             }
-            
-            // In a jam, send song change message to server, which will then broadcast
-            if (jamId && jamSocket && jamSocket.readyState === WebSocket.OPEN) {
-                jamSocket.send(JSON.stringify({
-                    type: "song_change",
-                    song: song
-                }));
+
+            if (jamId && !isHost) {
+                console.warn("Guests cannot change playback.");
+                return;
             }
-            
-            // Reset the audio player completely first
+
+            try {
+                showLoadingIndicator(true);
+                const resolved = await resolveSongStream(song);
+                const playlistIndex = currentPlaylist.findIndex(s => s.id === resolved.id);
+                if (playlistIndex !== -1) {
+                    currentPlaylist[playlistIndex] = { ...currentPlaylist[playlistIndex], ...resolved };
+                }
+
+                if (jamId && jamSocket && jamSocket.readyState === WebSocket.OPEN && isHost) {
+                    jamSocket.send(JSON.stringify({
+                        type: "song_change",
+                        song: { ...resolved, url: undefined }
+                    }));
+                }
+
+                await loadAudioSource(resolved, seekTime, true);
+            } catch (error) {
+                console.error("Failed to play song:", error);
+                alert('Failed to play audio: ' + error.message);
+            } finally {
+                showLoadingIndicator(false);
+            }
+        }
+
+        async function loadAudioSource(song, seekTime = 0, autoPlay = false) {
             audioPlayer.pause();
-            audioPlayer.src = '';
-            audioPlayer.load();
-            
-            // Add cache busting parameter to prevent stale connections
-            let audioUrl = song.url;
+            audioPlayer.onerror = null;
+            audioPlayer.onloadedmetadata = null;
+
+            const resolved = song.url ? song : await resolveSongStream(song);
+            let audioUrl = resolved.url;
             audioUrl += (audioUrl.includes('?') ? '&' : '?') + '_=' + Date.now();
-            
-            // Set up event listeners BEFORE setting the source
-            audioPlayer.onerror = (e) => {
-                console.error("Audio loading error:", e, audioUrl);
+
+            audioPlayer.onerror = async () => {
+                console.error("Audio loading error, refreshing stream...");
                 playPauseIcon.classList.remove('fa-pause');
                 playPauseIcon.classList.add('fa-play');
                 isPlaying = false;
-                
-                // For YouTube songs, try to refresh the stream URL
-                if (song.source === 'youtube') {
-                    console.log("Attempting to refresh YouTube stream URL...");
-                    const videoId = song.id.replace('yt_', '');
-                    refreshYouTubeStream(videoId)
-                        .then(refreshedSong => {
-                            if (refreshedSong) {
-                                // Update the song in playlist and try again
-                                const songIndex = currentPlaylist.findIndex(s => s.id === song.id);
-                                if (songIndex !== -1) {
-                                    currentPlaylist[songIndex] = refreshedSong;
-                                    syncPlaylistWithServer();
-                                    if (songIndex === currentSongIndex) {
-                                        playSong(refreshedSong, seekTime);
-                                    }
-                                }
-                            }
-                        })
-                        .catch(err => {
-                            console.error("Failed to refresh YouTube stream:", err);
-                            if (autoplayEnabled) setTimeout(() => playNextSong(), 1000);
-                        });
-                } else if (autoplayEnabled) {
-                    setTimeout(() => playNextSong(), 1000);
+                try {
+                    const refreshed = await resolveSongStream(resolved);
+                    const idx = currentPlaylist.findIndex(s => s.id === refreshed.id);
+                    if (idx !== -1) currentPlaylist[idx] = refreshed;
+                    await loadAudioSource(refreshed, audioPlayer.currentTime || 0, isPlaying);
+                } catch (err) {
+                    console.error("Stream refresh failed:", err);
+                    if (autoplayEnabled) setTimeout(() => playNextSong(), 1000);
                 }
             };
 
-            
             audioPlayer.onloadedmetadata = () => {
-                console.log("Audio metadata loaded, duration:", audioPlayer.duration);
                 if (seekTime > 0 && !isNaN(audioPlayer.duration) && seekTime < audioPlayer.duration) {
                     audioPlayer.currentTime = seekTime;
                 }
-                
-                // For guests, we wait for a 'sync' or 'song_change' message from the host to play.
-                // For hosts or solo players, we can play immediately.
-                if (!jamId || isHost) {
-                     audioPlayer.play().catch(error => {
+                if (autoPlay) {
+                    audioPlayer.play().catch(error => {
                         console.error("Error playing audio:", error);
                         playPauseIcon.classList.remove('fa-pause');
                         playPauseIcon.classList.add('fa-play');
@@ -1093,26 +1125,22 @@ frontend_html = """
                 updateProgressBar();
                 updateTotalTime();
             };
-            
-            // Now set the source and metadata
+
             audioPlayer.src = audioUrl;
-            audioPlayer.currentSong = song;
-            trackTitle.textContent = song.title;
-            artistName.textContent = song.artist || 'Unknown Artist';
-            albumArt.src = song.thumbnail || "https://placehold.co/128x128/4F46E5/FFFFFF?text=Album+Art";
-            
-            // Load the audio
+            audioPlayer.currentSong = resolved;
+            trackTitle.textContent = resolved.title;
+            artistName.textContent = resolved.artist || 'YouTube';
+            albumArt.src = resolved.thumbnail || "https://placehold.co/128x128/4F46E5/FFFFFF?text=Album+Art";
             audioPlayer.load();
 
-            playPauseIcon.classList.remove('fa-play');
-            playPauseIcon.classList.add('fa-pause');
-            isPlaying = true;
+            if (autoPlay) {
+                playPauseIcon.classList.remove('fa-play');
+                playPauseIcon.classList.add('fa-pause');
+                isPlaying = true;
+            }
 
-            // Highlight the current song in the playlist
-            document.querySelectorAll('.playlist-item').forEach(item => {
-                item.classList.remove('current-song');
-            });
-            const currentPlaylistItem = document.querySelector(`[data-song-id="${song.id}"]`);
+            document.querySelectorAll('.playlist-item').forEach(item => item.classList.remove('current-song'));
+            const currentPlaylistItem = document.querySelector(`[data-song-id="${resolved.id}"]`);
             if (currentPlaylistItem) {
                 currentPlaylistItem.classList.add('current-song');
                 currentPlaylistItem.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
@@ -1121,6 +1149,7 @@ frontend_html = """
 
 
         function pauseSong() {
+            if (!canControlPlayback) return;
             audioPlayer.pause();
             playPauseIcon.classList.remove('fa-pause');
             playPauseIcon.classList.add('fa-play');
@@ -1137,7 +1166,7 @@ frontend_html = """
         }
 
         function togglePlayPause() {
-            if (!audioPlayer.currentSong) return;
+            if (!canControlPlayback || !audioPlayer.currentSong) return;
 
             if (isPlaying) {
                 pauseSong();
@@ -1304,7 +1333,6 @@ frontend_html = """
             isHost = false;
             jamId = null;
             reconnectAttempts = 0;
-            isRotationMode = false;
         }
 
         function joinJamSession(jamIdToJoin) {
@@ -1339,16 +1367,18 @@ frontend_html = """
                 reconnectContainer.classList.add('hidden');
                 reconnectAttempts = 0;
                 if (isHost) {
-                    // Send initial state to the server
-                     jamSocket.send(JSON.stringify({
+                    jamSocket.send(JSON.stringify({
                         type: "host_init",
-                        song: audioPlayer.currentSong,
-                        playlist: currentPlaylist,
+                        song: audioPlayer.currentSong ? { ...audioPlayer.currentSong, url: undefined } : null,
+                        playlist: currentPlaylist.map(s => ({ ...s, url: undefined })),
                         is_playing: isPlaying,
                         position: audioPlayer.currentTime,
                         volume: audioPlayer.volume
                     }));
+                } else {
+                    jamSocket.send(JSON.stringify({ type: 'sync_request' }));
                 }
+                updateControlPermissions();
                 startHeartbeat();
 
                 // Set up UI for jam session
@@ -1405,8 +1435,10 @@ frontend_html = """
                         break;
                         
                     case 'initial_sync':
+                        isHost = !!data.you_are_host;
                         handleInitialSync(data);
                         updateParticipantsDisplay(data.host, data.guests);
+                        updateControlPermissions();
                         break;
                         
                     case 'participants_update':
@@ -1449,7 +1481,7 @@ frontend_html = """
         
         // This function sends frequent player state updates to the server.
         function sendPlayerStateUpdate() {
-            if (jamId && jamSocket && jamSocket.readyState === WebSocket.OPEN && isPlaying) {
+            if (jamId && jamSocket && jamSocket.readyState === WebSocket.OPEN && isPlaying && isHost) {
                 jamSocket.send(JSON.stringify({
                     type: "player_state_update",
                     is_playing: isPlaying,
@@ -1490,37 +1522,30 @@ frontend_html = """
             }
         }
 
-        function handleSongChange(data) {
-            // Stop current playback
+        async function handleSongChange(data) {
             audioPlayer.pause();
             audioPlayer.src = '';
-            
+
             if (!data.song) {
                 resetPlayerUI();
                 return;
             }
 
-            // Update UI with new song info
-            audioPlayer.currentSong = data.song;
-            trackTitle.textContent = data.song.title;
-            artistName.textContent = data.song.artist || 'Unknown Artist';
-            albumArt.src = data.song.thumbnail || "https://placehold.co/128x128/4F46E5/FFFFFF?text=Album+Art";
+            try {
+                showLoadingIndicator(true);
+                const resolved = await resolveSongStream(data.song);
+                const idx = currentPlaylist.findIndex(s => s.id === resolved.id);
+                if (idx !== -1) currentPlaylist[idx] = resolved;
 
-            // Set the new source
-            let audioUrl = data.song.url;
-            audioUrl += (audioUrl.includes('?') ? '&' : '?') + '_=' + Date.now();
-            audioPlayer.src = audioUrl;
-
-            // Load and play
-            audioPlayer.load();
-            if (data.is_playing) {
-                audioPlayer.play().catch(e => console.error("Autoplay failed after song change:", e));
+                await loadAudioSource(resolved, data.position || 0, !!data.is_playing);
+                isPlaying = !!data.is_playing;
+                playPauseIcon.className = `fas ${isPlaying ? 'fa-pause' : 'fa-play'} text-xl md:text-2xl`;
+                renderPlaylist();
+            } catch (error) {
+                console.error("Failed to load synced song:", error);
+            } finally {
+                showLoadingIndicator(false);
             }
-            
-            isPlaying = data.is_playing;
-            playPauseIcon.className = `fas ${isPlaying ? 'fa-pause' : 'fa-play'} text-xl md:text-2xl`;
-            
-            renderPlaylist(); // To update the highlight
         }
 
         function handleInitialSync(data) {
@@ -1548,8 +1573,11 @@ frontend_html = """
         }
 
         function syncPlaylistWithServer() {
-            if (jamId && jamSocket && jamSocket.readyState === WebSocket.OPEN) {
-                jamSocket.send(JSON.stringify({ type: 'playlist_update', playlist: currentPlaylist }));
+            if (jamId && jamSocket && jamSocket.readyState === WebSocket.OPEN && isHost) {
+                jamSocket.send(JSON.stringify({
+                    type: 'playlist_update',
+                    playlist: currentPlaylist.map(s => ({ ...s, url: undefined }))
+                }));
             }
         }
 
@@ -1568,8 +1596,8 @@ frontend_html = """
             const currentSongId = audioPlayer.currentSong ? audioPlayer.currentSong.id : null;
             currentSongIndex = currentSongId ? currentPlaylist.findIndex(s => s.id === currentSongId) : -1;
 
-            // Auto-load first song if no song is loaded
-            if (currentSongIndex === -1 && currentPlaylist.length > 0) {
+            // Auto-load first song for host or solo mode only
+            if (currentSongIndex === -1 && currentPlaylist.length > 0 && (!jamId || isHost)) {
                 currentSongIndex = 0;
                 playSong(currentPlaylist[0]);
             }
@@ -1595,13 +1623,13 @@ frontend_html = """
 
                 li.addEventListener('click', (e) => {
                     if (e.target.closest('.remove-song-button')) return;
-                     if (currentSongIndex !== idx) {
+                    if (!canControlPlayback) return;
+                    if (currentSongIndex !== idx) {
                         currentSongIndex = idx;
-                        isRotationMode = false;
                         playSong(currentPlaylist[currentSongIndex]);
                     } else if (!isPlaying) {
-                         togglePlayPause();
-                     }
+                        togglePlayPause();
+                    }
                 });
             });
 
@@ -1616,13 +1644,15 @@ frontend_html = """
 
         function addSongToPlaylist(song) {
             if (currentPlaylist.some(s => s.id === song.id)) return;
-            isRotationMode = false;
-            currentPlaylist.push(song);
+            const entry = { ...song };
+            delete entry.url;
+            currentPlaylist.push(entry);
             renderPlaylist();
             syncPlaylistWithServer();
         }
 
         function removeSongFromPlaylist(songId) {
+            if (!canControlPlayback) return;
             const idx = currentPlaylist.findIndex(s => s.id === songId);
             if (idx === -1) return;
 
@@ -1647,69 +1677,24 @@ frontend_html = """
         }
         
         function playNextSong() {
-            if (!currentPlaylist.length) { 
-                resetPlayerUI(); 
-                return; 
+            if (!canControlPlayback || !currentPlaylist.length) {
+                resetPlayerUI();
+                return;
             }
-            // playNextSong is now only for sequential playback.
-            // Rotation mode is handled by playNextAndRotate directly.
-            isRotationMode = false;
             currentSongIndex = (currentSongIndex + 1) % currentPlaylist.length;
             playSong(currentPlaylist[currentSongIndex]);
             renderPlaylist();
         }
-        
-        // Renamed from original for clarity
-        function playRandomSongsAndBeginRotation() {
-            if (!hostedSongs.length) {
-                alert('No hosted songs available to start rotation.');
-                return;
-            }
-            isRotationMode = true;
-            // Create a shuffled list of unique songs
-            const shuffled = [...hostedSongs].sort(() => 0.5 - Math.random());
-            currentPlaylist = shuffled.slice(0, Math.min(5, hostedSongs.length));
-            currentSongIndex = 0;
-            // Sync the new playlist with the jam session
-            syncPlaylistWithServer();
-            // Render the new playlist in the UI
+
+        function clearPlaylist() {
+            if (!canControlPlayback) return;
+            if (!currentPlaylist.length) return;
+            if (!confirm('Clear the entire playlist?')) return;
+            currentPlaylist = [];
+            currentSongIndex = -1;
+            resetPlayerUI();
             renderPlaylist();
-            // Play the first song
-            playSong(currentPlaylist[currentSongIndex]);
-        }
-
-        function playNextAndRotate() {
-            if (!currentPlaylist.length || !hostedSongs.length) {
-                return resetPlayerUI();
-            }
-
-            const lastPlayedIndex = currentSongIndex;
-            
-            // Remove the song that just finished.
-            currentPlaylist.splice(lastPlayedIndex, 1);
-
-            // Find a new song that isn't already in the playlist.
-            const availableSongs = hostedSongs.filter(song => 
-                !currentPlaylist.some(pSong => pSong.id === song.id)
-            );
-
-            if (availableSongs.length > 0) {
-                const newSong = availableSongs[Math.floor(Math.random() * availableSongs.length)];
-                currentPlaylist.push(newSong); // Add the new song to the end.
-            }
-
-            if (currentPlaylist.length === 0) {
-                return resetPlayerUI();
-            }
-
-            // The next song is at the same index as the one just removed.
-            // If the last song was removed, wrap around to the beginning.
-            currentSongIndex = (lastPlayedIndex >= currentPlaylist.length) ? 0 : lastPlayedIndex;
-            
-            // IMPORTANT: Sync playlist FIRST, then send the song change command.
             syncPlaylistWithServer();
-            playSong(currentPlaylist[currentSongIndex]);
-            renderPlaylist(); // Update UI to show new playlist
         }
         
         function resetPlayerUI() {
@@ -1746,46 +1731,20 @@ frontend_html = """
             try {
                 showLoadingIndicator(true);
                 const streamInfo = await getYouTubeStream(videoId);
-                
-                const youtubeSong = {
-                    id: `yt_${videoId}`,
-                    title: streamInfo.title,
-                    artist: streamInfo.artist || 'YouTube Artist',
-                    url: streamInfo.url,
-                    thumbnail: streamInfo.thumbnail || 'https://placehold.co/128x128/FF0000/FFFFFF?text=YouTube',
-                    duration: streamInfo.duration,
-                    source: 'youtube'
-                };
-                
-                isRotationMode = false;
+                const youtubeSong = buildYouTubeSong(streamInfo, videoId);
+
                 if (immediate) {
-                    currentPlaylist.splice(currentSongIndex + 1, 0, youtubeSong);
-                    currentSongIndex++;
-                    renderPlaylist();
-                    playSong(youtubeSong);
-                    syncPlaylistWithServer();
+                    addSongToPlaylist(youtubeSong);
+                    currentSongIndex = currentPlaylist.length - 1;
+                    await playSong(youtubeSong);
                 } else {
                     addSongToPlaylist(youtubeSong);
                 }
-                
             } catch (error) {
                 alert('Failed to play YouTube audio: ' + error.message);
             } finally {
                 showLoadingIndicator(false);
             }
-        }
-        
-        async function refreshYouTubeStream(videoId) {
-            const streamInfo = await getYouTubeStream(videoId);
-            return {
-                id: `yt_${videoId}`,
-                title: streamInfo.title,
-                artist: streamInfo.artist || 'YouTube Artist',
-                url: streamInfo.url,
-                thumbnail: streamInfo.thumbnail || 'https://placehold.co/128x128/FF0000/FFFFFF?text=YouTube',
-                duration: streamInfo.duration,
-                source: 'youtube'
-            };
         }
 
         function showLoadingIndicator(show) {
@@ -1804,10 +1763,10 @@ frontend_html = """
 
         // --- Unified Search Functions ---
         function openUnifiedSearchModal() {
+            if (!canControlPlayback) return;
             unifiedSearchModal.classList.remove('hidden');
             unifiedSearchInput.value = '';
-            unifiedSearchResults.innerHTML = '<p class="text-gray-500 text-center py-4">Start typing to search...</p>';
-            if (!hostedSongs.length) fetchHostedSongs();
+            unifiedSearchResults.innerHTML = '<p class="text-gray-500 text-center py-4">Search YouTube or paste a link...</p>';
             unifiedSearchInput.focus();
         }
 
@@ -1819,35 +1778,38 @@ frontend_html = """
             const query = unifiedSearchInput.value.trim();
             if (!query) return;
             unifiedSearchResults.innerHTML = '<p class="text-center py-4"><i class="fas fa-spinner fa-spin mr-2"></i>Searching...</p>';
-            
+
+            const directVideoId = extractYouTubeVideoId(query);
+            if (directVideoId) {
+                try {
+                    const streamInfo = await getYouTubeStream(directVideoId);
+                    unifiedSearchResults.innerHTML = '';
+                    unifiedSearchResults.appendChild(createSearchResultItem({
+                        id: directVideoId,
+                        title: streamInfo.title,
+                        artist: streamInfo.artist,
+                        thumbnail: streamInfo.thumbnail,
+                        duration: streamInfo.duration
+                    }, 'youtube'));
+                } catch (error) {
+                    unifiedSearchResults.innerHTML = '<p class="text-red-500 text-center py-4">Invalid or unavailable YouTube link.</p>';
+                }
+                return;
+            }
+
             try {
-                const localResults = hostedSongs.filter(song => 
-                    song.title.toLowerCase().includes(query.toLowerCase()) || 
-                    (song.artist && song.artist.toLowerCase().includes(query.toLowerCase()))
-                ).slice(0, 5);
                 const youtubeResults = await searchYouTube(query);
-                
                 unifiedSearchResults.innerHTML = '';
-                if (!localResults.length && !youtubeResults.length) {
+                if (!youtubeResults.length) {
                     unifiedSearchResults.innerHTML = '<p class="text-center py-4">No results found</p>';
                     return;
                 }
-                
-                if (localResults.length) {
-                    const header = document.createElement('div');
-                    header.className = 'text-sm font-semibold text-gray-700 mb-2';
-                    header.textContent = 'Local Songs';
-                    unifiedSearchResults.appendChild(header);
-                    localResults.forEach(song => unifiedSearchResults.appendChild(createSearchResultItem(song, 'local')));
-                }
-                
-                if (youtubeResults.length) {
-                    const header = document.createElement('div');
-                    header.className = 'text-sm font-semibold text-gray-700 mb-2 mt-4';
-                    header.textContent = 'YouTube Results';
-                    unifiedSearchResults.appendChild(header);
-                    youtubeResults.forEach(video => unifiedSearchResults.appendChild(createSearchResultItem(video, 'youtube')));
-                }
+
+                const header = document.createElement('div');
+                header.className = 'text-sm font-semibold text-gray-700 mb-2';
+                header.textContent = 'YouTube Results';
+                unifiedSearchResults.appendChild(header);
+                youtubeResults.forEach(video => unifiedSearchResults.appendChild(createSearchResultItem(video, 'youtube')));
             } catch (error) {
                 unifiedSearchResults.innerHTML = '<p class="text-red-500 text-center py-4">Search failed.</p>';
             }
@@ -1876,17 +1838,9 @@ frontend_html = """
                 addButton.disabled = true;
 
                 try {
-                    if (source === 'local') {
-                        addSongToPlaylist(item);
-                    } else if (source === 'youtube') {
-                        showLoadingIndicator(true);
-                        const streamInfo = await getYouTubeStream(item.id);
-                        const youtubeSong = {
-                            id: `yt_${item.id}`, title: streamInfo.title, artist: streamInfo.artist,
-                            url: streamInfo.url, thumbnail: streamInfo.thumbnail, duration: streamInfo.duration, source: 'youtube'
-                        };
-                        addSongToPlaylist(youtubeSong);
-                    }
+                    showLoadingIndicator(true);
+                    const streamInfo = await getYouTubeStream(item.id);
+                    addSongToPlaylist(buildYouTubeSong(streamInfo, item.id));
                     addButton.textContent = 'Added';
                     addButton.classList.replace('bg-indigo-500', 'bg-gray-400');
                 } catch (error) {
@@ -1899,56 +1853,25 @@ frontend_html = """
             });
             
             resultDiv.querySelector('.min-w-0').addEventListener('click', () => {
-                 isRotationMode = false;
-                 if (source === 'local') {
-                    addSongToPlaylist(item);
-                    if (!audioPlayer.currentSong) {
-                        currentSongIndex = currentPlaylist.length - 1;
-                        playSong(item);
-                    }
-                    closeUnifiedSearchModal();
-                } else {
-                    playYouTubeAudio(item.id, true);
-                    closeUnifiedSearchModal();
-                }
+                playYouTubeAudio(item.id, true);
+                closeUnifiedSearchModal();
             });
             return resultDiv;
-        }
-
-        // --- Hosted songs functions ---
-        async function fetchHostedSongs() {
-            try {
-                hostedSongs = await (await fetch('/get-songs')).json();
-            } catch (e) {
-                console.error('fetchHostedSongs failed', e);
-            }
         }
 
         // --- Event listeners ---
         playPauseButton.addEventListener('click', togglePlayPause);
         audioPlayer.addEventListener('timeupdate', updateProgressBar);
         
-        // --- IMPROVEMENT 1 & 2: REVISED 'ended' EVENT LOGIC ---
         audioPlayer.addEventListener('ended', () => {
-            if (autoplayEnabled && currentPlaylist.length > 0) {
-                // If in rotation mode, the client is the source of truth for the next song.
-                // This applies whether in a jam session or not, ensuring the rotation
-                // logic (remove-and-add) is executed and synced.
-                if (isRotationMode) {
-                    playNextAndRotate();
-                }
-                // If in a jam (but not rotation), let the server dictate the next song
-                // to keep all clients in sync with a simple sequential playlist.
-                else if (jamId && jamSocket && jamSocket.readyState === WebSocket.OPEN) {
-                    jamSocket.send(JSON.stringify({ type: 'song_ended' }));
-                }
-                // If playing solo (not in a jam, not in rotation)
-                else if (!jamId) {
-                    playNextSong(); // This will call the normal sequential next song logic
-                }
-            } else {
-                // If autoplay is off or playlist is empty, just pause.
+            if (!autoplayEnabled || !currentPlaylist.length) {
                 pauseSong();
+                return;
+            }
+            if (jamId && jamSocket && jamSocket.readyState === WebSocket.OPEN && isHost) {
+                jamSocket.send(JSON.stringify({ type: 'song_ended' }));
+            } else if (!jamId) {
+                playNextSong();
             }
         });
 
@@ -1963,11 +1886,11 @@ frontend_html = """
             const seekTime = (progressBar.value / 100) * audioPlayer.duration;
             currentTimeSpan.textContent = formatTime(seekTime);
         });
-        progressBar.addEventListener('change', () => { // 'change' fires after mouse up
-            if (isNaN(audioPlayer.duration)) return;
+        progressBar.addEventListener('change', () => {
+            if (!canControlPlayback || isNaN(audioPlayer.duration)) return;
             const seekTime = (progressBar.value / 100) * audioPlayer.duration;
             audioPlayer.currentTime = seekTime;
-            if (jamId && jamSocket && jamSocket.readyState === WebSocket.OPEN) {
+            if (jamId && jamSocket && jamSocket.readyState === WebSocket.OPEN && isHost) {
                 jamSocket.send(JSON.stringify({ type: 'seek', position: seekTime }));
             }
         });
@@ -1975,26 +1898,35 @@ frontend_html = """
         volumeBar.addEventListener('input', (e) => audioPlayer.volume = e.target.value / 100);
 
         nextButton.addEventListener('click', () => {
-            if (!currentPlaylist.length) return;
-            if (isRotationMode) {
-                playNextAndRotate();
-            } else {
-                playNextSong();
-            }
+            if (!canControlPlayback || !currentPlaylist.length) return;
+            playNextSong();
         });
         autoplayToggle.addEventListener('click', toggleAutoplay);
         rewindButton.addEventListener('click', () => {
+            if (!canControlPlayback) return;
             const newTime = Math.max(0, audioPlayer.currentTime - 10);
             audioPlayer.currentTime = newTime;
-            if (jamId) jamSocket.send(JSON.stringify({ type: 'seek', position: newTime }));
+            if (jamId && isHost) jamSocket.send(JSON.stringify({ type: 'seek', position: newTime }));
         });
         forwardButton.addEventListener('click', () => {
+            if (!canControlPlayback) return;
             const newTime = Math.min(audioPlayer.duration || 0, audioPlayer.currentTime + 10);
             audioPlayer.currentTime = newTime;
-            if (jamId) jamSocket.send(JSON.stringify({ type: 'seek', position: newTime }));
+            if (jamId && isHost) jamSocket.send(JSON.stringify({ type: 'seek', position: newTime }));
         });
 
-        playRandomHostedSongsButton.addEventListener('click', playRandomSongsAndBeginRotation);
+        pasteYoutubeButton.addEventListener('click', async () => {
+            if (!canControlPlayback) return;
+            const link = prompt('Paste a YouTube URL or video ID:');
+            if (!link) return;
+            const videoId = extractYouTubeVideoId(link);
+            if (!videoId) {
+                alert('Invalid YouTube link.');
+                return;
+            }
+            await playYouTubeAudio(videoId, true);
+        });
+        managePlaylistButton.addEventListener('click', clearPlaylist);
         showAddOptionsButton.addEventListener('click', openUnifiedSearchModal);
 
         // Unified search event listeners
@@ -2024,9 +1956,9 @@ frontend_html = """
         jamToggle.addEventListener('click', () => jamId ? endJamSession() : startJamSession());
 
         document.addEventListener('DOMContentLoaded', () => {
-            fetchHostedSongs();
             resetPlayerUI();
             renderPlaylist();
+            updateControlPermissions();
             volumeBar.value = Math.round((audioPlayer.volume || 1) * 100);
             volumeBar.style.setProperty('--volume', volumeBar.value + '%');
             const savedAutoplay = localStorage.getItem('autoplayEnabled');
