@@ -51,6 +51,8 @@ async def serve_ads():
 # ----------------------------
 active_jams: Dict[str, Dict] = {}  # in-memory jam sessions
 SYNC_THROTTLE_SEC = 2.5  # low-bandwidth sync interval
+_api_cache: Dict[str, tuple] = {}  # key -> (expires_at, payload)
+CACHE_TTL_SEC = 300
 
 # Improved YouTube DL options for better audio stability
 def _node_runtime_path() -> Optional[str]:
@@ -104,7 +106,20 @@ TRENDING_QUERIES = {
     "ar": ("Arabic Trending", ["arabic trending songs"]),
 }
 
-SKIP_TITLE_KEYWORDS = ("mix", "mashup", "playlist", "jukebox", "non-stop", "nonstop", "evergreen", "back to back")
+SKIP_TITLE_KEYWORDS = ("non-stop", "nonstop", "back to back", "hours mix", "hour mix", "8d audio")
+
+def cache_get(key: str):
+    item = _api_cache.get(key)
+    if not item:
+        return None
+    expires_at, payload = item
+    if time.time() > expires_at:
+        _api_cache.pop(key, None)
+        return None
+    return payload
+
+def cache_set(key: str, payload: dict):
+    _api_cache[key] = (time.time() + CACHE_TTL_SEC, payload)
 
 YDL_OPTS = {
     'format': 'bestaudio/best',
@@ -172,24 +187,36 @@ def normalize_language(lang: Optional[str]) -> str:
 def youtube_thumbnail(video_id: str) -> str:
     return f"https://i.ytimg.com/vi/{video_id}/hqdefault.jpg"
 
-def format_youtube_entry(entry: dict) -> Optional[dict]:
+def format_youtube_entry(entry: dict, strict: bool = True) -> Optional[dict]:
     if not entry or not entry.get("id"):
         return None
     video_id = entry["id"]
     title = entry.get("title") or "Unknown Title"
     lower_title = title.lower()
-    if any(k in lower_title for k in SKIP_TITLE_KEYWORDS):
-        return None
     duration = entry.get("duration") or 0
-    if duration and (duration < 60 or duration > 900):
-        return None
+    if strict:
+        if any(k in lower_title for k in SKIP_TITLE_KEYWORDS):
+            return None
+        if duration and (duration < 30 or duration > 1800):
+            return None
     return {
         "id": video_id,
         "video_id": video_id,
         "title": title,
         "duration": duration,
         "thumbnail": entry.get("thumbnail") or youtube_thumbnail(video_id),
-        "artist": entry.get("uploader") or entry.get("channel") or "YouTube",
+        "artist": entry.get("uploader") or entry.get("channel") or entry.get("artist") or "YouTube",
+        "source": "youtube",
+    }
+
+def song_from_video_id(video_id: str, title: str = "YouTube Track", artist: str = "YouTube") -> dict:
+    return {
+        "id": video_id,
+        "video_id": video_id,
+        "title": title,
+        "duration": 0,
+        "thumbnail": youtube_thumbnail(video_id),
+        "artist": artist,
         "source": "youtube",
     }
 
@@ -199,9 +226,14 @@ def search_youtube_entries(query: str, count: int = 15) -> list:
         info = ydl.extract_info(f"ytsearch{count}:{query}", download=False)
     entries = []
     for entry in info.get("entries") or []:
-        formatted = format_youtube_entry(entry)
+        formatted = format_youtube_entry(entry, strict=True)
         if formatted:
             entries.append(formatted)
+    if not entries:
+        for entry in info.get("entries") or []:
+            formatted = format_youtube_entry(entry, strict=False)
+            if formatted:
+                entries.append(formatted)
     return entries
 
 # ----------------------------
@@ -272,19 +304,21 @@ async def youtube_search(query: str = Query(..., min_length=1)):
         return JSONResponse({"error": "Search failed"}, status_code=500)
 
 def collect_language_results(lang_map: dict, code: str, limit: int) -> tuple:
+    if code not in lang_map:
+        code = "en"
     label, queries = lang_map[code]
     random.shuffle(queries)
     collected = []
     seen = set()
     for query in queries:
-        for entry in search_youtube_entries(query, count=20):
+        for entry in search_youtube_entries(query, count=25):
             if entry["id"] in seen:
                 continue
             seen.add(entry["id"])
             collected.append(entry)
-            if len(collected) >= limit * 2:
+            if len(collected) >= limit * 3:
                 break
-        if len(collected) >= limit * 2:
+        if len(collected) >= limit * 3:
             break
     random.shuffle(collected)
     return label, collected[:limit]
@@ -295,19 +329,24 @@ async def youtube_trending(
     limit: int = Query(12, ge=4, le=20),
 ):
     """Trending songs by language — shown on app startup."""
+    code = normalize_language(lang)
+    cache_key = f"trending:{code}:{limit}"
+    cached = cache_get(cache_key)
+    if cached:
+        return JSONResponse(cached)
     try:
-        code = normalize_language(lang)
         if code not in TRENDING_QUERIES:
             code = "en"
         label, results = collect_language_results(TRENDING_QUERIES, code, limit)
-        return JSONResponse({
-            "language": code,
-            "language_label": label,
-            "results": results,
-        })
+        payload = {"language": code, "language_label": label, "results": results}
+        if results:
+            cache_set(cache_key, payload)
+        return JSONResponse(payload)
     except Exception:
         logger.exception("YouTube trending error")
-        return JSONResponse({"error": "Trending failed"}, status_code=500)
+        if cached:
+            return JSONResponse(cached)
+        return JSONResponse({"error": "Trending failed", "results": []}, status_code=200)
 
 @app.get("/youtube/discover")
 async def youtube_discover(
@@ -330,28 +369,36 @@ async def youtube_discover(
 @app.get("/youtube/meta/{video_id}")
 async def youtube_meta(video_id: str):
     """Lightweight metadata for a video id (no stream extraction)."""
-    if not extract_video_id(video_id):
+    vid = extract_video_id(video_id)
+    if not vid:
         raise HTTPException(status_code=400, detail="Invalid video id")
-    video_id = extract_video_id(video_id)
+    fallback = song_from_video_id(vid)
     try:
         ydl_opts = _base_ydl_opts(flat=True)
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            info = ydl.extract_info(f"https://www.youtube.com/watch?v={video_id}", download=False)
-        if not info:
-            raise HTTPException(status_code=404, detail="Video not found")
-        return JSONResponse({
-            "video_id": video_id,
-            "title": info.get("title", "Unknown Title"),
-            "duration": info.get("duration", 0),
-            "thumbnail": info.get("thumbnail") or youtube_thumbnail(video_id),
-            "artist": info.get("uploader", "YouTube"),
-            "source": "youtube",
-        })
-    except HTTPException:
-        raise
+            info = ydl.extract_info(f"https://www.youtube.com/watch?v={vid}", download=False)
+        if info:
+            formatted = format_youtube_entry(info, strict=False) or fallback
+            return JSONResponse({
+                "video_id": vid,
+                "id": vid,
+                "title": formatted["title"],
+                "duration": formatted.get("duration", 0),
+                "thumbnail": formatted.get("thumbnail") or youtube_thumbnail(vid),
+                "artist": formatted.get("artist", "YouTube"),
+                "source": "youtube",
+            })
     except Exception:
-        logger.exception("YouTube meta error")
-        raise HTTPException(status_code=500, detail="Failed to load video metadata")
+        logger.exception("YouTube meta error for %s", vid)
+    return JSONResponse({
+        "video_id": vid,
+        "id": vid,
+        "title": fallback["title"],
+        "duration": 0,
+        "thumbnail": youtube_thumbnail(vid),
+        "artist": "YouTube",
+        "source": "youtube",
+    })
 
 # ----------------------------
 # YouTube streaming endpoint (robust)
@@ -1092,6 +1139,14 @@ frontend_html = """
         .hidden { display: none !important; }
     </style>
     <script src="https://www.youtube.com/iframe_api"></script>
+    <script>
+        window._ytInitQueue = window._ytInitQueue || [];
+        window.onYouTubeIframeAPIReady = function() {
+            window._ytApiLoaded = true;
+            window._ytInitQueue.forEach(function(fn) { try { fn(); } catch(e) {} });
+            window._ytInitQueue = [];
+        };
+    </script>
 </head>
 <body>
 <div class="app-shell">
@@ -1330,7 +1385,15 @@ frontend_html = """
             load() {}
         };
 
-        window.onYouTubeIframeAPIReady = function() {
+        function escapeHtml(text) {
+            const d = document.createElement('div');
+            d.textContent = text || '';
+            return d.innerHTML;
+        }
+
+        function ensureYouTubePlayer() {
+            if (ytPlayer) return;
+            if (!document.getElementById('youtube-player')) return;
             ytPlayer = new YT.Player('youtube-player', {
                 height: '1',
                 width: '1',
@@ -1341,7 +1404,8 @@ frontend_html = """
                     fs: 0,
                     modestbranding: 1,
                     rel: 0,
-                    playsinline: 1
+                    playsinline: 1,
+                    origin: window.location.origin
                 },
                 events: {
                     onReady: onYTReady,
@@ -1349,7 +1413,17 @@ frontend_html = """
                     onError: onYTError
                 }
             });
-        };
+        }
+
+        function bootYouTubePlayer() {
+            if (window.YT && window.YT.Player) {
+                ensureYouTubePlayer();
+            } else {
+                window._ytInitQueue.push(ensureYouTubePlayer);
+            }
+        }
+
+        bootYouTubePlayer();
 
         function onYTReady() {
             ytReady = true;
@@ -1376,8 +1450,9 @@ frontend_html = """
             }
         }
 
-        function onYTError() {
-            showToast('This video cannot be played. Skipping...');
+        function onYTError(event) {
+            console.warn('YouTube player error', event && event.data);
+            showToast('Cannot play this video. Trying next...');
             if (autoplayEnabled) setTimeout(() => isRotationMode ? playNextAndRotate() : playNextSong(), 800);
         }
 
@@ -1482,21 +1557,27 @@ frontend_html = """
 
             if (!ytReady) {
                 pendingPlayback = { song: normalized, seekTime, autoPlay };
+                bootYouTubePlayer();
                 return normalized;
             }
 
-            if (autoPlay) {
-                ytPlayer.loadVideoById({ videoId, startSeconds: seekTime });
-                isPlaying = true;
-                playPauseIcon.classList.remove('fa-play');
-                playPauseIcon.classList.add('fa-pause');
-            } else {
-                ytPlayer.cueVideoById({ videoId, startSeconds: seekTime });
-                isPlaying = false;
-                playPauseIcon.classList.remove('fa-pause');
-                playPauseIcon.classList.add('fa-play');
+            try {
+                if (autoPlay) {
+                    ytPlayer.loadVideoById({ videoId, startSeconds: seekTime });
+                    isPlaying = true;
+                    playPauseIcon.classList.remove('fa-play');
+                    playPauseIcon.classList.add('fa-pause');
+                } else {
+                    ytPlayer.cueVideoById({ videoId, startSeconds: seekTime });
+                    isPlaying = false;
+                    playPauseIcon.classList.remove('fa-pause');
+                    playPauseIcon.classList.add('fa-play');
+                }
+            } catch (e) {
+                console.error('loadVideoById failed', e);
+                throw e;
             }
-            updateTotalTime();
+            setTimeout(updateTotalTime, 500);
             return normalized;
         }
 
@@ -2096,24 +2177,37 @@ frontend_html = """
             updateLanguageBadge();
             trendingGrid.innerHTML = '<div class="skeleton"></div><div class="skeleton"></div><div class="skeleton"></div><div class="skeleton"></div>';
             try {
-                const res = await fetch(`/youtube/trending?lang=${encodeURIComponent(lang)}&limit=12`);
+                const controller = new AbortController();
+                const timer = setTimeout(() => controller.abort(), 45000);
+                const res = await fetch(`/youtube/trending?lang=${encodeURIComponent(lang)}&limit=12`, { signal: controller.signal });
+                clearTimeout(timer);
                 const data = await res.json();
                 trendingGrid.innerHTML = '';
                 if (!data.results || !data.results.length) {
-                    trendingGrid.innerHTML = '<p class="empty-state">No trending songs found</p>';
+                    trendingGrid.innerHTML = '<p class="empty-state">No trending found. Tap Random Mix or Search.</p>';
                     return;
                 }
                 data.results.forEach(item => {
                     const card = document.createElement('div');
                     card.className = 'trend-card';
-                    card.innerHTML = `
-                        <img src="${item.thumbnail}" alt="" loading="lazy">
-                        <div class="info">
-                            <div class="title">${item.title}</div>
-                            <div class="artist">${item.artist || 'YouTube'}</div>
-                        </div>`;
+                    const img = document.createElement('img');
+                    img.src = item.thumbnail || `https://i.ytimg.com/vi/${item.id}/hqdefault.jpg`;
+                    img.alt = '';
+                    img.loading = 'lazy';
+                    const info = document.createElement('div');
+                    info.className = 'info';
+                    const title = document.createElement('div');
+                    title.className = 'title';
+                    title.textContent = item.title || 'Unknown';
+                    const artist = document.createElement('div');
+                    artist.className = 'artist';
+                    artist.textContent = item.artist || 'YouTube';
+                    info.appendChild(title);
+                    info.appendChild(artist);
+                    card.appendChild(img);
+                    card.appendChild(info);
                     card.addEventListener('click', async () => {
-                        const song = buildYouTubeSong(item, item.id);
+                        const song = buildYouTubeSong(item, item.id || item.video_id);
                         addSongToPlaylist(song);
                         currentSongIndex = currentPlaylist.length - 1;
                         await playSong(song);
@@ -2121,7 +2215,8 @@ frontend_html = """
                     trendingGrid.appendChild(card);
                 });
             } catch (e) {
-                trendingGrid.innerHTML = '<p class="empty-state">Could not load trending</p>';
+                console.error('loadTrending', e);
+                trendingGrid.innerHTML = '<p class="empty-state">Trending slow to load. Try Random Mix or Search.</p>';
             }
         }
         
@@ -2161,11 +2256,20 @@ frontend_html = """
             return (await response.json()).results || [];
         }
 
-        async function playYouTubeAudio(videoId, immediate = false) {
+        async function playYouTubeAudio(videoId, immediate = false, item = null) {
             try {
                 showLoadingIndicator(true);
-                const meta = await fetchVideoMeta(videoId);
-                const youtubeSong = buildYouTubeSong(meta, videoId);
+                let youtubeSong;
+                if (item) {
+                    youtubeSong = buildYouTubeSong(item, videoId);
+                } else {
+                    try {
+                        const meta = await fetchVideoMeta(videoId);
+                        youtubeSong = buildYouTubeSong(meta, videoId);
+                    } catch (e) {
+                        youtubeSong = buildYouTubeSong({ title: 'YouTube Track', artist: 'YouTube' }, videoId);
+                    }
+                }
                 if (immediate) {
                     addSongToPlaylist(youtubeSong);
                     currentSongIndex = currentPlaylist.length - 1;
@@ -2213,13 +2317,9 @@ frontend_html = """
 
             const directVideoId = extractYouTubeVideoId(query);
             if (directVideoId) {
-                try {
-                    const meta = await fetchVideoMeta(directVideoId);
-                    unifiedSearchResults.innerHTML = '';
-                    unifiedSearchResults.appendChild(createSearchResultItem(meta, 'youtube'));
-                } catch (error) {
-                    unifiedSearchResults.innerHTML = '<p class="text-red-500 text-center py-4">Invalid or unavailable YouTube link.</p>';
-                }
+                unifiedSearchResults.innerHTML = '';
+                const item = { id: directVideoId, video_id: directVideoId, title: 'YouTube Video', artist: 'YouTube', thumbnail: `https://i.ytimg.com/vi/${directVideoId}/hqdefault.jpg` };
+                unifiedSearchResults.appendChild(createSearchResultItem(item, 'youtube'));
                 return;
             }
 
@@ -2274,7 +2374,7 @@ frontend_html = """
             });
             
             resultDiv.querySelector('.meta').addEventListener('click', () => {
-                playYouTubeAudio(vid, true);
+                playYouTubeAudio(vid, true, item);
                 closeUnifiedSearchModal();
             });
             return resultDiv;
@@ -2324,10 +2424,11 @@ frontend_html = """
             if (!link) return;
             const videoId = extractYouTubeVideoId(link);
             if (!videoId) {
-                alert('Invalid YouTube link.');
+                showToast('Invalid YouTube link.');
                 return;
             }
             await playYouTubeAudio(videoId, true);
+            switchTab('player');
         });
         managePlaylistButton.addEventListener('click', toggleManagePlaylist);
         showAddOptionsButton.addEventListener('click', openUnifiedSearchModal);
@@ -2364,6 +2465,7 @@ frontend_html = """
         autoplayToggle.addEventListener('click', toggleAutoplay);
 
         document.addEventListener('DOMContentLoaded', () => {
+            bootYouTubePlayer();
             resetPlayerUI();
             renderPlaylist();
             updateLanguageBadge();
