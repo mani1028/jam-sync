@@ -14,7 +14,8 @@
 
 ## Features
 
-- **YouTube audio only** — search, paste a link, or add from results; no external song storage
+- **Random Mix** — one-click playlist based on your browser language (Telugu, Hindi, English, etc.)
+- **YouTube playback** — reliable in-browser audio via YouTube IFrame API
 - **Real-time sync** — play, pause, seek, and track changes stay aligned across devices
 - **Host control** — only the host can change playback; guests listen along
 - **Shared playlist** — build a queue together (host adds songs)
@@ -98,7 +99,9 @@ gunicorn -k uvicorn.workers.UvicornWorker -w 2 -b 0.0.0.0:8000 app:app
 | `GET /` | Web UI |
 | `GET /create-jam?name=Host` | Create a jam room |
 | `GET /youtube/search?query=...` | Search YouTube |
-| `GET /youtube/stream/{video_id}` | Resolve audio stream URL |
+| `GET /youtube/discover?lang=te&limit=12` | Language-based random song discovery |
+| `GET /youtube/meta/{video_id}` | Video metadata |
+| `GET /health` | Health check |
 | `WS /ws/jam/{jam_id}?username=...` | Real-time sync |
 
 ## Recent changes

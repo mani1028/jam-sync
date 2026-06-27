@@ -5,6 +5,8 @@ import uuid
 import time
 import zlib
 import logging
+import random
+import shutil
 import asyncio
 from datetime import datetime
 from typing import Dict, Optional
@@ -53,6 +55,44 @@ HOST_ONLY_MESSAGE_TYPES = frozenset({
 })
 
 # Improved YouTube DL options for better audio stability
+def _node_runtime_path() -> Optional[str]:
+    return os.environ.get("NODE_PATH") or shutil.which("node") or "/exec-daemon/node"
+
+def _base_ydl_opts(flat: bool = False) -> dict:
+    opts = {
+        "quiet": True,
+        "no_warnings": True,
+        "ignoreerrors": True,
+        "noplaylist": True,
+    }
+    node = _node_runtime_path()
+    if node:
+        opts["js_runtimes"] = {"node": {"path": node}}
+    if flat:
+        opts.update({
+            "extract_flat": "in_playlist",
+            "skip_download": True,
+            "default_search": "ytsearch",
+        })
+    return opts
+
+LANGUAGE_DISCOVERY = {
+    "te": ("Telugu", ["telugu songs latest", "telugu hit songs", "tollywood songs"]),
+    "hi": ("Hindi", ["hindi songs latest", "bollywood songs", "hindi romantic songs"]),
+    "ta": ("Tamil", ["tamil songs latest", "tamil hit songs", "kollywood songs"]),
+    "kn": ("Kannada", ["kannada songs latest", "kannada hit songs"]),
+    "ml": ("Malayalam", ["malayalam songs latest", "malayalam hit songs"]),
+    "en": ("English", ["english pop hits", "top english songs", "english music"]),
+    "es": ("Spanish", ["canciones populares", "musica latina hits"]),
+    "fr": ("French", ["chansons françaises", "french pop hits"]),
+    "de": ("German", ["deutsche hits", "german pop songs"]),
+    "ja": ("Japanese", ["jpop hits", "japanese songs"]),
+    "ko": ("Korean", ["kpop hits", "korean songs"]),
+    "ar": ("Arabic", ["arabic songs hits", "arabic music"]),
+}
+
+SKIP_TITLE_KEYWORDS = ("mix", "mashup", "playlist", "jukebox", "non-stop", "nonstop", "evergreen", "back to back")
+
 YDL_OPTS = {
     'format': 'bestaudio/best',
     'noplaylist': True,
@@ -112,6 +152,56 @@ def validate_message(msg: str) -> bool:
         return False
     return len(msg) <= 500
 
+def normalize_language(lang: Optional[str]) -> str:
+    code = (lang or "en").strip().lower().split("-")[0]
+    return code if code in LANGUAGE_DISCOVERY else "en"
+
+def youtube_thumbnail(video_id: str) -> str:
+    return f"https://i.ytimg.com/vi/{video_id}/hqdefault.jpg"
+
+def format_youtube_entry(entry: dict) -> Optional[dict]:
+    if not entry or not entry.get("id"):
+        return None
+    video_id = entry["id"]
+    title = entry.get("title") or "Unknown Title"
+    lower_title = title.lower()
+    if any(k in lower_title for k in SKIP_TITLE_KEYWORDS):
+        return None
+    duration = entry.get("duration") or 0
+    if duration and (duration < 60 or duration > 900):
+        return None
+    return {
+        "id": video_id,
+        "video_id": video_id,
+        "title": title,
+        "duration": duration,
+        "thumbnail": entry.get("thumbnail") or youtube_thumbnail(video_id),
+        "artist": entry.get("uploader") or entry.get("channel") or "YouTube",
+        "source": "youtube",
+    }
+
+def search_youtube_entries(query: str, count: int = 15) -> list:
+    ydl_opts = _base_ydl_opts(flat=True)
+    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+        info = ydl.extract_info(f"ytsearch{count}:{query}", download=False)
+    entries = []
+    for entry in info.get("entries") or []:
+        formatted = format_youtube_entry(entry)
+        if formatted:
+            entries.append(formatted)
+    return entries
+
+# ----------------------------
+# Routes (continued)
+# ----------------------------
+@app.get("/health")
+async def health():
+    return JSONResponse({
+        "status": "ok",
+        "active_jams": len(active_jams),
+        "service": "JamSync",
+    })
+
 # ----------------------------
 # Routes (continued)
 # ----------------------------
@@ -160,36 +250,72 @@ async def create_jam(name: str = Query("Host", min_length=1, max_length=20)):
 
 @app.get("/youtube/search")
 async def youtube_search(query: str = Query(..., min_length=1)):
-    """Search YouTube for videos"""
+    """Search YouTube for individual songs (metadata only)."""
     try:
-        ydl_opts = {
-            'quiet': True,
-            'no_warnings': True,
-            'extract_flat': True,
-            'skip_download': True,
-            'default_search': 'ytsearch',
-            'ignoreerrors': True,
-        }
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            info = ydl.extract_info(f"ytsearch10:{query}", download=False)
-            if not info or 'entries' not in info:
-                return JSONResponse({"results": []})
-            results = []
-            for entry in info['entries']:
-                if not entry:
-                    continue
-                results.append({
-                    "id": entry.get('id'),
-                    "title": entry.get('title', 'Unknown Title'),
-                    "duration": entry.get('duration', 0),
-                    "thumbnail": entry.get('thumbnail'),
-                    "artist": entry.get('uploader', 'Unknown Artist'),
-                    "source": "youtube"
-                })
-            return JSONResponse({"results": results})
+        results = search_youtube_entries(query, count=12)
+        return JSONResponse({"results": results})
     except Exception:
         logger.exception("YouTube search error")
         return JSONResponse({"error": "Search failed"}, status_code=500)
+
+@app.get("/youtube/discover")
+async def youtube_discover(
+    lang: str = Query("en", min_length=2, max_length=5),
+    limit: int = Query(10, ge=3, le=20),
+):
+    """Discover songs for a language — used by Random Play."""
+    try:
+        code = normalize_language(lang)
+        label, queries = LANGUAGE_DISCOVERY[code]
+        random.shuffle(queries)
+        collected = []
+        seen = set()
+        for query in queries:
+            for entry in search_youtube_entries(query, count=20):
+                if entry["id"] in seen:
+                    continue
+                seen.add(entry["id"])
+                collected.append(entry)
+                if len(collected) >= limit * 2:
+                    break
+            if len(collected) >= limit * 2:
+                break
+        random.shuffle(collected)
+        results = collected[:limit]
+        return JSONResponse({
+            "language": code,
+            "language_label": label,
+            "results": results,
+        })
+    except Exception:
+        logger.exception("YouTube discover error")
+        return JSONResponse({"error": "Discover failed"}, status_code=500)
+
+@app.get("/youtube/meta/{video_id}")
+async def youtube_meta(video_id: str):
+    """Lightweight metadata for a video id (no stream extraction)."""
+    if not extract_video_id(video_id):
+        raise HTTPException(status_code=400, detail="Invalid video id")
+    video_id = extract_video_id(video_id)
+    try:
+        ydl_opts = _base_ydl_opts(flat=True)
+        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+            info = ydl.extract_info(f"https://www.youtube.com/watch?v={video_id}", download=False)
+        if not info:
+            raise HTTPException(status_code=404, detail="Video not found")
+        return JSONResponse({
+            "video_id": video_id,
+            "title": info.get("title", "Unknown Title"),
+            "duration": info.get("duration", 0),
+            "thumbnail": info.get("thumbnail") or youtube_thumbnail(video_id),
+            "artist": info.get("uploader", "YouTube"),
+            "source": "youtube",
+        })
+    except HTTPException:
+        raise
+    except Exception:
+        logger.exception("YouTube meta error")
+        raise HTTPException(status_code=500, detail="Failed to load video metadata")
 
 # ----------------------------
 # YouTube streaming endpoint (robust)
@@ -242,20 +368,15 @@ async def youtube_stream(video_id: str):
     # Try an ordered list of yt-dlp options to increase chance of success across hosts
     attempts = [
         {
+            **_base_ydl_opts(),
             'format': 'bestaudio[ext=m4a]/bestaudio/best',
-            'noplaylist': True,
-            'quiet': True,
-            'no_warnings': True,
-            'source_address': '0.0.0.0',
+            'extract_flat': False,
             'nocheckcertificate': True,
-            'ignoreerrors': True,
-            'logtostderr': False,
             'prefer_ffmpeg': True,
             'geo_bypass': True,
             'geo_bypass_country': 'US',
-            'extract_flat': False,
         },
-        YDL_OPTS,  # fallback to the generic options defined above
+        {**_base_ydl_opts(), **YDL_OPTS},
     ]
 
     for ydl_opts in attempts:
@@ -756,6 +877,43 @@ frontend_html = """
             50% { opacity: 0.5; }
             100% { opacity: 1; }
         }
+        #youtube-player-wrap {
+            position: absolute;
+            width: 1px;
+            height: 1px;
+            overflow: hidden;
+            opacity: 0;
+            pointer-events: none;
+        }
+        .lang-badge {
+            display: inline-block;
+            background: #eef2ff;
+            color: #4338ca;
+            font-size: 0.7rem;
+            padding: 0.15rem 0.5rem;
+            border-radius: 9999px;
+            margin-left: 0.5rem;
+        }
+        #toast-container {
+            position: fixed;
+            bottom: 1.5rem;
+            right: 1.5rem;
+            z-index: 60;
+        }
+        .toast {
+            background: #111827;
+            color: white;
+            padding: 0.75rem 1rem;
+            border-radius: 0.5rem;
+            margin-top: 0.5rem;
+            box-shadow: 0 10px 25px rgba(0,0,0,0.2);
+            font-size: 0.875rem;
+            animation: slideIn 0.25s ease;
+        }
+        @keyframes slideIn {
+            from { transform: translateY(10px); opacity: 0; }
+            to { transform: translateY(0); opacity: 1; }
+        }
         @media (max-width: 768px) {
             body {
                 flex-direction: column;
@@ -764,13 +922,14 @@ frontend_html = """
             }
         }
     </style>
-
+    <script src="https://www.youtube.com/iframe_api"></script>
 </head>
 <body class="bg-gradient-to-br from-indigo-50 to-purple-100 min-h-screen flex justify-center items-center p-4 relative">
     <div class="audio-player-card bg-white shadow-xl rounded-2xl p-6 md:p-8 w-full max-w-sm border border-gray-100">
-        <h2 class="text-2xl md:text-3xl font-extrabold text-center text-gray-800 mb-6 tracking-tight">
+        <h2 class="text-2xl md:text-3xl font-extrabold text-center text-gray-800 mb-2 tracking-tight">
             JamSync
         </h2>
+        <p class="text-center text-xs text-gray-500 mb-6">Listen to YouTube audio together</p>
         
         <div id="jam-container" class="mb-6 p-4 bg-gray-50 rounded-lg border border-gray-200">
             <div class="flex items-center justify-between mb-3">
@@ -835,7 +994,7 @@ frontend_html = """
             <p id="artist-name" class="text-xs md:text-sm text-gray-600 truncate">Artist Name</p>
         </div>
 
-        <audio id="audio-player"></audio>
+        <div id="youtube-player-wrap"><div id="youtube-player"></div></div>
 
         <div class="progress-bar-container w-full mb-4">
             <input type="range" id="progress-bar" value="0" min="0" max="100" class="w-full h-2 rounded-lg appearance-none cursor-pointer bg-gray-200">
@@ -874,8 +1033,12 @@ frontend_html = """
             <i class="fas fa-volume-up text-gray-600 text-base"></i>
         </div>
         
-        <div class="flex justify-center mt-6">
-            <button id="paste-youtube-button" class="px-4 py-2 bg-red-600 text-white rounded-lg shadow hover:bg-red-700 transition-colors duration-200 text-sm">
+        <div class="flex flex-col items-center gap-3 mt-6">
+            <button id="play-random-button" class="w-full px-4 py-3 bg-purple-600 text-white rounded-lg shadow hover:bg-purple-700 transition-colors duration-200 text-sm font-semibold">
+                <i class="fas fa-random mr-2"></i>Random Mix
+                <span id="language-badge" class="lang-badge">EN</span>
+            </button>
+            <button id="paste-youtube-button" class="w-full px-4 py-2 bg-red-600 text-white rounded-lg shadow hover:bg-red-700 transition-colors duration-200 text-sm">
                 <i class="fab fa-youtube mr-2"></i>Paste YouTube Link
             </button>
         </div>
@@ -890,7 +1053,7 @@ frontend_html = """
                 <i class="fas fa-plus mr-2"></i>Add Songs
             </button>
             <button id="manage-playlist-button" class="px-4 py-2 bg-gray-200 text-gray-700 rounded-lg shadow hover:bg-gray-300 transition-colors duration-200 text-sm">
-                <i class="fas fa-trash mr-2"></i>Clear Playlist
+                <i class="fas fa-edit mr-2"></i>Manage Playlist
             </button>
         </div>
         <ul id="playlist-container" class="space-y-3 max-h-80 overflow-y-auto pr-2 mt-6 border-t border-gray-200 pt-6">
@@ -930,9 +1093,10 @@ frontend_html = """
         </div>
     </div>
 
+    <div id="toast-container"></div>
+
     <script>
         // Get DOM elements
-        const audioPlayer = document.getElementById('audio-player');
         const playPauseButton = document.getElementById('play-pause-button');
         const playPauseIcon = document.getElementById('play-pause-icon');
         const progressBar = document.getElementById('progress-bar');
@@ -947,6 +1111,8 @@ frontend_html = """
         const rewindButton = document.getElementById('rewind-button');
         const forwardButton = document.getElementById('forward-button');
         const autoplayToggle = document.getElementById('autoplay-toggle');
+        const playRandomButton = document.getElementById('play-random-button');
+        const languageBadge = document.getElementById('language-badge');
         const pasteYoutubeButton = document.getElementById('paste-youtube-button');
         const showAddOptionsButton = document.getElementById('show-add-options-button');
         const managePlaylistButton = document.getElementById('manage-playlist-button');
@@ -993,8 +1159,118 @@ frontend_html = """
         let reconnectTimeout = null;
         let username = "Guest";
         let autoplayEnabled = false;
+        let isRotationMode = false;
         let isSeeking = false;
         let canControlPlayback = true;
+        let ytPlayer = null;
+        let ytReady = false;
+        let pendingPlayback = null;
+        let progressTimer = null;
+        let userLanguage = (navigator.language || 'en').split('-')[0];
+
+        const audioPlayer = {
+            currentSong: null,
+            get currentTime() {
+                return ytPlayer && ytReady ? ytPlayer.getCurrentTime() || 0 : 0;
+            },
+            set currentTime(value) {
+                if (ytPlayer && ytReady) ytPlayer.seekTo(value, true);
+            },
+            get duration() {
+                return ytPlayer && ytReady ? ytPlayer.getDuration() || 0 : 0;
+            },
+            get volume() {
+                return ytPlayer && ytReady ? (ytPlayer.getVolume() || 100) / 100 : 1;
+            },
+            set volume(value) {
+                if (ytPlayer && ytReady) ytPlayer.setVolume(Math.round(value * 100));
+            },
+            get paused() {
+                return !isPlaying;
+            },
+            pause() {
+                if (ytPlayer && ytReady) ytPlayer.pauseVideo();
+            },
+            play() {
+                if (ytPlayer && ytReady) ytPlayer.playVideo();
+                return Promise.resolve();
+            },
+            load() {}
+        };
+
+        window.onYouTubeIframeAPIReady = function() {
+            ytPlayer = new YT.Player('youtube-player', {
+                height: '1',
+                width: '1',
+                playerVars: {
+                    autoplay: 0,
+                    controls: 0,
+                    disablekb: 1,
+                    fs: 0,
+                    modestbranding: 1,
+                    rel: 0,
+                    playsinline: 1
+                },
+                events: {
+                    onReady: onYTReady,
+                    onStateChange: onYTStateChange,
+                    onError: onYTError
+                }
+            });
+        };
+
+        function onYTReady() {
+            ytReady = true;
+            if (pendingPlayback) {
+                const { song, seekTime, autoPlay } = pendingPlayback;
+                pendingPlayback = null;
+                loadYouTubeVideo(song, seekTime, autoPlay);
+            }
+        }
+
+        function onYTStateChange(event) {
+            if (event.data === YT.PlayerState.PLAYING) {
+                isPlaying = true;
+                playPauseIcon.classList.remove('fa-play');
+                playPauseIcon.classList.add('fa-pause');
+                startProgressTimer();
+            } else if (event.data === YT.PlayerState.PAUSED) {
+                isPlaying = false;
+                playPauseIcon.classList.remove('fa-pause');
+                playPauseIcon.classList.add('fa-play');
+            } else if (event.data === YT.PlayerState.ENDED) {
+                isPlaying = false;
+                handleTrackEnded();
+            }
+        }
+
+        function onYTError() {
+            showToast('This video cannot be played. Skipping...');
+            if (autoplayEnabled) setTimeout(() => isRotationMode ? playNextAndRotate() : playNextSong(), 800);
+        }
+
+        function startProgressTimer() {
+            clearInterval(progressTimer);
+            progressTimer = setInterval(updateProgressBar, 500);
+        }
+
+        function showToast(message) {
+            const container = document.getElementById('toast-container');
+            const toast = document.createElement('div');
+            toast.className = 'toast';
+            toast.textContent = message;
+            container.appendChild(toast);
+            setTimeout(() => toast.remove(), 3500);
+        }
+
+        function detectUserLanguage() {
+            return (navigator.language || 'en').split('-')[0].toLowerCase();
+        }
+
+        function updateLanguageBadge() {
+            userLanguage = detectUserLanguage();
+            languageBadge.textContent = userLanguage.toUpperCase();
+        }
 
         // --- YouTube helpers ---
         function extractYouTubeVideoId(input) {
@@ -1017,23 +1293,17 @@ frontend_html = """
             return extractYouTubeVideoId(song.url || '');
         }
 
-        function buildYouTubeSong(streamInfo, videoId) {
+        function buildYouTubeSong(item, videoId) {
+            const id = videoId || item.video_id || item.id;
             return {
-                id: `yt_${videoId}`,
-                video_id: videoId,
-                title: streamInfo.title || 'Unknown Title',
-                artist: streamInfo.artist || 'YouTube',
-                thumbnail: streamInfo.thumbnail || 'https://placehold.co/128x128/FF0000/FFFFFF?text=YT',
-                duration: streamInfo.duration || 0,
+                id: `yt_${id}`,
+                video_id: id,
+                title: item.title || 'Unknown Title',
+                artist: item.artist || item.uploader || 'YouTube',
+                thumbnail: item.thumbnail || `https://i.ytimg.com/vi/${id}/hqdefault.jpg`,
+                duration: item.duration || 0,
                 source: 'youtube'
             };
-        }
-
-        async function resolveSongStream(song) {
-            const videoId = getVideoIdFromSong(song);
-            if (!videoId) throw new Error('Missing YouTube video id');
-            const streamInfo = await getYouTubeStream(videoId);
-            return { ...buildYouTubeSong(streamInfo, videoId), url: streamInfo.url };
         }
 
         function updateControlPermissions() {
@@ -1041,7 +1311,7 @@ frontend_html = """
             const disabled = !canControlPlayback;
             [playPauseButton, nextButton, rewindButton, forwardButton, progressBar,
              volumeBar, autoplayToggle, showAddOptionsButton, managePlaylistButton,
-             pasteYoutubeButton].forEach(el => {
+             pasteYoutubeButton, playRandomButton].forEach(el => {
                 if (!el) return;
                 el.disabled = disabled;
                 el.classList.toggle('opacity-50', disabled);
@@ -1049,101 +1319,66 @@ frontend_html = """
             });
         }
 
-        // --- Audio Player Logic ---
-        async function playSong(song, seekTime = 0) {
-            if (!song) {
-                console.warn("Attempted to play null song.");
-                return;
+        function updateNowPlayingUI(song) {
+            audioPlayer.currentSong = song;
+            trackTitle.textContent = song.title;
+            artistName.textContent = song.artist || 'YouTube';
+            albumArt.src = song.thumbnail || `https://i.ytimg.com/vi/${song.video_id}/hqdefault.jpg`;
+            document.querySelectorAll('.playlist-item').forEach(item => item.classList.remove('current-song'));
+            const currentPlaylistItem = document.querySelector(`[data-song-id="${song.id}"]`);
+            if (currentPlaylistItem) {
+                currentPlaylistItem.classList.add('current-song');
+                currentPlaylistItem.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+            }
+        }
+
+        function loadYouTubeVideo(song, seekTime = 0, autoPlay = true) {
+            const videoId = getVideoIdFromSong(song);
+            if (!videoId) throw new Error('Missing YouTube video id');
+            const normalized = buildYouTubeSong(song, videoId);
+            updateNowPlayingUI(normalized);
+
+            if (!ytReady) {
+                pendingPlayback = { song: normalized, seekTime, autoPlay };
+                return normalized;
             }
 
-            if (jamId && !isHost) {
-                console.warn("Guests cannot change playback.");
-                return;
+            if (autoPlay) {
+                ytPlayer.loadVideoById({ videoId, startSeconds: seekTime });
+                isPlaying = true;
+                playPauseIcon.classList.remove('fa-play');
+                playPauseIcon.classList.add('fa-pause');
+            } else {
+                ytPlayer.cueVideoById({ videoId, startSeconds: seekTime });
+                isPlaying = false;
+                playPauseIcon.classList.remove('fa-pause');
+                playPauseIcon.classList.add('fa-play');
             }
+            updateTotalTime();
+            return normalized;
+        }
+
+        async function playSong(song, seekTime = 0) {
+            if (!song) return;
+            if (jamId && !isHost) return;
 
             try {
                 showLoadingIndicator(true);
-                const resolved = await resolveSongStream(song);
-                const playlistIndex = currentPlaylist.findIndex(s => s.id === resolved.id);
-                if (playlistIndex !== -1) {
-                    currentPlaylist[playlistIndex] = { ...currentPlaylist[playlistIndex], ...resolved };
-                }
+                const normalized = loadYouTubeVideo(song, seekTime, true);
+                const playlistIndex = currentPlaylist.findIndex(s => s.id === normalized.id);
+                if (playlistIndex !== -1) currentPlaylist[playlistIndex] = normalized;
 
                 if (jamId && jamSocket && jamSocket.readyState === WebSocket.OPEN && isHost) {
                     jamSocket.send(JSON.stringify({
                         type: "song_change",
-                        song: { ...resolved, url: undefined }
+                        song: normalized
                     }));
                 }
-
-                await loadAudioSource(resolved, seekTime, true);
             } catch (error) {
                 console.error("Failed to play song:", error);
-                alert('Failed to play audio: ' + error.message);
+                showToast('Failed to play: ' + error.message);
             } finally {
                 showLoadingIndicator(false);
-            }
-        }
-
-        async function loadAudioSource(song, seekTime = 0, autoPlay = false) {
-            audioPlayer.pause();
-            audioPlayer.onerror = null;
-            audioPlayer.onloadedmetadata = null;
-
-            const resolved = song.url ? song : await resolveSongStream(song);
-            let audioUrl = resolved.url;
-            audioUrl += (audioUrl.includes('?') ? '&' : '?') + '_=' + Date.now();
-
-            audioPlayer.onerror = async () => {
-                console.error("Audio loading error, refreshing stream...");
-                playPauseIcon.classList.remove('fa-pause');
-                playPauseIcon.classList.add('fa-play');
-                isPlaying = false;
-                try {
-                    const refreshed = await resolveSongStream(resolved);
-                    const idx = currentPlaylist.findIndex(s => s.id === refreshed.id);
-                    if (idx !== -1) currentPlaylist[idx] = refreshed;
-                    await loadAudioSource(refreshed, audioPlayer.currentTime || 0, isPlaying);
-                } catch (err) {
-                    console.error("Stream refresh failed:", err);
-                    if (autoplayEnabled) setTimeout(() => playNextSong(), 1000);
-                }
-            };
-
-            audioPlayer.onloadedmetadata = () => {
-                if (seekTime > 0 && !isNaN(audioPlayer.duration) && seekTime < audioPlayer.duration) {
-                    audioPlayer.currentTime = seekTime;
-                }
-                if (autoPlay) {
-                    audioPlayer.play().catch(error => {
-                        console.error("Error playing audio:", error);
-                        playPauseIcon.classList.remove('fa-pause');
-                        playPauseIcon.classList.add('fa-play');
-                        isPlaying = false;
-                    });
-                }
-                updateProgressBar();
-                updateTotalTime();
-            };
-
-            audioPlayer.src = audioUrl;
-            audioPlayer.currentSong = resolved;
-            trackTitle.textContent = resolved.title;
-            artistName.textContent = resolved.artist || 'YouTube';
-            albumArt.src = resolved.thumbnail || "https://placehold.co/128x128/4F46E5/FFFFFF?text=Album+Art";
-            audioPlayer.load();
-
-            if (autoPlay) {
-                playPauseIcon.classList.remove('fa-play');
-                playPauseIcon.classList.add('fa-pause');
-                isPlaying = true;
-            }
-
-            document.querySelectorAll('.playlist-item').forEach(item => item.classList.remove('current-song'));
-            const currentPlaylistItem = document.querySelector(`[data-song-id="${resolved.id}"]`);
-            if (currentPlaylistItem) {
-                currentPlaylistItem.classList.add('current-song');
-                currentPlaylistItem.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
             }
         }
 
@@ -1333,6 +1568,7 @@ frontend_html = """
             isHost = false;
             jamId = null;
             reconnectAttempts = 0;
+            isRotationMode = false;
         }
 
         function joinJamSession(jamIdToJoin) {
@@ -1369,8 +1605,8 @@ frontend_html = """
                 if (isHost) {
                     jamSocket.send(JSON.stringify({
                         type: "host_init",
-                        song: audioPlayer.currentSong ? { ...audioPlayer.currentSong, url: undefined } : null,
-                        playlist: currentPlaylist.map(s => ({ ...s, url: undefined })),
+                        song: audioPlayer.currentSong,
+                        playlist: currentPlaylist,
                         is_playing: isPlaying,
                         position: audioPlayer.currentTime,
                         volume: audioPlayer.volume
@@ -1523,21 +1759,13 @@ frontend_html = """
         }
 
         async function handleSongChange(data) {
-            audioPlayer.pause();
-            audioPlayer.src = '';
-
             if (!data.song) {
                 resetPlayerUI();
                 return;
             }
-
             try {
                 showLoadingIndicator(true);
-                const resolved = await resolveSongStream(data.song);
-                const idx = currentPlaylist.findIndex(s => s.id === resolved.id);
-                if (idx !== -1) currentPlaylist[idx] = resolved;
-
-                await loadAudioSource(resolved, data.position || 0, !!data.is_playing);
+                loadYouTubeVideo(data.song, data.position || 0, !!data.is_playing);
                 isPlaying = !!data.is_playing;
                 playPauseIcon.className = `fas ${isPlaying ? 'fa-pause' : 'fa-play'} text-xl md:text-2xl`;
                 renderPlaylist();
@@ -1559,11 +1787,6 @@ frontend_html = """
                     is_playing: data.is_playing,
                     position: data.position
                 });
-                // Set initial position and volume
-                audioPlayer.onloadedmetadata = () => {
-                    if (data.position > 0) audioPlayer.currentTime = data.position;
-                    updateTotalTime();
-                };
             }
             if (typeof data.volume !== 'undefined') {
                 audioPlayer.volume = data.volume;
@@ -1576,7 +1799,7 @@ frontend_html = """
             if (jamId && jamSocket && jamSocket.readyState === WebSocket.OPEN && isHost) {
                 jamSocket.send(JSON.stringify({
                     type: 'playlist_update',
-                    playlist: currentPlaylist.map(s => ({ ...s, url: undefined }))
+                    playlist: currentPlaylist
                 }));
             }
         }
@@ -1626,6 +1849,7 @@ frontend_html = """
                     if (!canControlPlayback) return;
                     if (currentSongIndex !== idx) {
                         currentSongIndex = idx;
+                        isRotationMode = false;
                         playSong(currentPlaylist[currentSongIndex]);
                     } else if (!isPlaying) {
                         togglePlayPause();
@@ -1644,9 +1868,8 @@ frontend_html = """
 
         function addSongToPlaylist(song) {
             if (currentPlaylist.some(s => s.id === song.id)) return;
-            const entry = { ...song };
-            delete entry.url;
-            currentPlaylist.push(entry);
+            isRotationMode = false;
+            currentPlaylist.push(buildYouTubeSong(song, getVideoIdFromSong(song)));
             renderPlaylist();
             syncPlaylistWithServer();
         }
@@ -1681,25 +1904,108 @@ frontend_html = """
                 resetPlayerUI();
                 return;
             }
+            isRotationMode = false;
             currentSongIndex = (currentSongIndex + 1) % currentPlaylist.length;
             playSong(currentPlaylist[currentSongIndex]);
             renderPlaylist();
+        }
+
+        async function playRandomByLanguage() {
+            if (!canControlPlayback) return;
+            try {
+                showLoadingIndicator(true);
+                const lang = detectUserLanguage();
+                const response = await fetch(`/youtube/discover?lang=${encodeURIComponent(lang)}&limit=12`);
+                if (!response.ok) throw new Error('Could not load songs for your language');
+                const data = await response.json();
+                if (!data.results || !data.results.length) throw new Error('No songs found');
+
+                isRotationMode = true;
+                autoplayEnabled = true;
+                autoplayToggle.classList.add('active');
+                autoplayToggle.title = 'Autoplay: ON';
+                localStorage.setItem('autoplayEnabled', 'true');
+
+                currentPlaylist = data.results.map(item => buildYouTubeSong(item, item.id));
+                currentSongIndex = 0;
+                renderPlaylist();
+                syncPlaylistWithServer();
+                await playSong(currentPlaylist[0]);
+                showToast(`Random ${data.language_label || lang.toUpperCase()} mix started`);
+            } catch (error) {
+                showToast(error.message);
+            } finally {
+                showLoadingIndicator(false);
+            }
+        }
+
+        async function playNextAndRotate() {
+            if (!canControlPlayback || !currentPlaylist.length) return resetPlayerUI();
+
+            const lastPlayedIndex = currentSongIndex;
+            currentPlaylist.splice(lastPlayedIndex, 1);
+
+            try {
+                const lang = detectUserLanguage();
+                const response = await fetch(`/youtube/discover?lang=${encodeURIComponent(lang)}&limit=5`);
+                const data = await response.json();
+                const existing = new Set(currentPlaylist.map(s => s.video_id));
+                for (const item of (data.results || [])) {
+                    if (!existing.has(item.id)) {
+                        currentPlaylist.push(buildYouTubeSong(item, item.id));
+                        break;
+                    }
+                }
+            } catch (e) {
+                console.warn('Could not fetch next random song', e);
+            }
+
+            if (!currentPlaylist.length) return resetPlayerUI();
+            currentSongIndex = lastPlayedIndex >= currentPlaylist.length ? 0 : lastPlayedIndex;
+            syncPlaylistWithServer();
+            await playSong(currentPlaylist[currentSongIndex]);
+            renderPlaylist();
+        }
+
+        function handleTrackEnded() {
+            if (!autoplayEnabled || !currentPlaylist.length) {
+                pauseSong();
+                return;
+            }
+            if (isRotationMode) {
+                playNextAndRotate();
+            } else if (jamId && jamSocket && jamSocket.readyState === WebSocket.OPEN && isHost) {
+                jamSocket.send(JSON.stringify({ type: 'song_ended' }));
+            } else if (!jamId) {
+                playNextSong();
+            }
         }
 
         function clearPlaylist() {
             if (!canControlPlayback) return;
             if (!currentPlaylist.length) return;
             if (!confirm('Clear the entire playlist?')) return;
+            isRotationMode = false;
             currentPlaylist = [];
             currentSongIndex = -1;
             resetPlayerUI();
             renderPlaylist();
             syncPlaylistWithServer();
         }
+
+        function toggleManagePlaylist() {
+            if (!canControlPlayback) return;
+            if (!currentPlaylist.length) {
+                showToast('Playlist is empty');
+                return;
+            }
+            const action = confirm('Clear entire playlist?\n\nOK = Clear all\nCancel = keep playlist');
+            if (action) clearPlaylist();
+        }
         
         function resetPlayerUI() {
             audioPlayer.pause();
-            audioPlayer.src = '';
+            if (ytPlayer && ytReady) ytPlayer.stopVideo();
             audioPlayer.currentSong = null;
             progressBar.value = 0;
             progressBar.style.setProperty('--progress', '0%');
@@ -1714,10 +2020,16 @@ frontend_html = """
             if(jamId) syncPlaylistWithServer();
         }
 
-        // --- YouTube Audio Streaming Functions ---
-        async function getYouTubeStream(videoId) {
-            const response = await fetch(`/youtube/stream/${videoId}`);
-            if (!response.ok) throw new Error('Failed to get YouTube stream');
+        // --- YouTube API Functions ---
+        async function fetchVideoMeta(videoId) {
+            const response = await fetch(`/youtube/meta/${videoId}`);
+            if (!response.ok) throw new Error('Video not found');
+            return await response.json();
+        }
+
+        async function discoverSongs(lang, limit = 10) {
+            const response = await fetch(`/youtube/discover?lang=${encodeURIComponent(lang)}&limit=${limit}`);
+            if (!response.ok) throw new Error('Discover failed');
             return await response.json();
         }
 
@@ -1730,9 +2042,8 @@ frontend_html = """
         async function playYouTubeAudio(videoId, immediate = false) {
             try {
                 showLoadingIndicator(true);
-                const streamInfo = await getYouTubeStream(videoId);
-                const youtubeSong = buildYouTubeSong(streamInfo, videoId);
-
+                const meta = await fetchVideoMeta(videoId);
+                const youtubeSong = buildYouTubeSong(meta, videoId);
                 if (immediate) {
                     addSongToPlaylist(youtubeSong);
                     currentSongIndex = currentPlaylist.length - 1;
@@ -1741,7 +2052,7 @@ frontend_html = """
                     addSongToPlaylist(youtubeSong);
                 }
             } catch (error) {
-                alert('Failed to play YouTube audio: ' + error.message);
+                showToast('Failed to play: ' + error.message);
             } finally {
                 showLoadingIndicator(false);
             }
@@ -1782,15 +2093,9 @@ frontend_html = """
             const directVideoId = extractYouTubeVideoId(query);
             if (directVideoId) {
                 try {
-                    const streamInfo = await getYouTubeStream(directVideoId);
+                    const meta = await fetchVideoMeta(directVideoId);
                     unifiedSearchResults.innerHTML = '';
-                    unifiedSearchResults.appendChild(createSearchResultItem({
-                        id: directVideoId,
-                        title: streamInfo.title,
-                        artist: streamInfo.artist,
-                        thumbnail: streamInfo.thumbnail,
-                        duration: streamInfo.duration
-                    }, 'youtube'));
+                    unifiedSearchResults.appendChild(createSearchResultItem(meta, 'youtube'));
                 } catch (error) {
                     unifiedSearchResults.innerHTML = '<p class="text-red-500 text-center py-4">Invalid or unavailable YouTube link.</p>';
                 }
@@ -1838,9 +2143,7 @@ frontend_html = """
                 addButton.disabled = true;
 
                 try {
-                    showLoadingIndicator(true);
-                    const streamInfo = await getYouTubeStream(item.id);
-                    addSongToPlaylist(buildYouTubeSong(streamInfo, item.id));
+                    addSongToPlaylist(buildYouTubeSong(item, item.id));
                     addButton.textContent = 'Added';
                     addButton.classList.replace('bg-indigo-500', 'bg-gray-400');
                 } catch (error) {
@@ -1853,7 +2156,7 @@ frontend_html = """
             });
             
             resultDiv.querySelector('.min-w-0').addEventListener('click', () => {
-                playYouTubeAudio(item.id, true);
+                playYouTubeAudio(item.id || item.video_id, true);
                 closeUnifiedSearchModal();
             });
             return resultDiv;
@@ -1861,23 +2164,7 @@ frontend_html = """
 
         // --- Event listeners ---
         playPauseButton.addEventListener('click', togglePlayPause);
-        audioPlayer.addEventListener('timeupdate', updateProgressBar);
-        
-        audioPlayer.addEventListener('ended', () => {
-            if (!autoplayEnabled || !currentPlaylist.length) {
-                pauseSong();
-                return;
-            }
-            if (jamId && jamSocket && jamSocket.readyState === WebSocket.OPEN && isHost) {
-                jamSocket.send(JSON.stringify({ type: 'song_ended' }));
-            } else if (!jamId) {
-                playNextSong();
-            }
-        });
-
-        audioPlayer.addEventListener('volumechange', () => {
-            volumeBar.style.setProperty('--volume', audioPlayer.volume * 100 + '%');
-        });
+        startProgressTimer();
 
         progressBar.addEventListener('mousedown', () => { isSeeking = true; });
         progressBar.addEventListener('mouseup', () => { isSeeking = false; });
@@ -1899,7 +2186,8 @@ frontend_html = """
 
         nextButton.addEventListener('click', () => {
             if (!canControlPlayback || !currentPlaylist.length) return;
-            playNextSong();
+            if (isRotationMode) playNextAndRotate();
+            else playNextSong();
         });
         autoplayToggle.addEventListener('click', toggleAutoplay);
         rewindButton.addEventListener('click', () => {
@@ -1915,6 +2203,7 @@ frontend_html = """
             if (jamId && isHost) jamSocket.send(JSON.stringify({ type: 'seek', position: newTime }));
         });
 
+        playRandomButton.addEventListener('click', playRandomByLanguage);
         pasteYoutubeButton.addEventListener('click', async () => {
             if (!canControlPlayback) return;
             const link = prompt('Paste a YouTube URL or video ID:');
@@ -1926,7 +2215,7 @@ frontend_html = """
             }
             await playYouTubeAudio(videoId, true);
         });
-        managePlaylistButton.addEventListener('click', clearPlaylist);
+        managePlaylistButton.addEventListener('click', toggleManagePlaylist);
         showAddOptionsButton.addEventListener('click', openUnifiedSearchModal);
 
         // Unified search event listeners
@@ -1959,6 +2248,7 @@ frontend_html = """
             resetPlayerUI();
             renderPlaylist();
             updateControlPermissions();
+            updateLanguageBadge();
             volumeBar.value = Math.round((audioPlayer.volume || 1) * 100);
             volumeBar.style.setProperty('--volume', volumeBar.value + '%');
             const savedAutoplay = localStorage.getItem('autoplayEnabled');
