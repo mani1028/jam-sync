@@ -49,7 +49,7 @@ async def serve_ads():
 # ----------------------------
 # Config / State
 # ----------------------------
-APP_VERSION = "3.1.1"
+APP_VERSION = "3.1.2"
 SYNC_THROTTLE_SEC = 2.5  # low-bandwidth sync interval
 active_jams: Dict[str, Dict] = {}  # in-memory jam sessions
 _api_cache: Dict[str, tuple] = {}  # key -> (expires_at, payload)
@@ -798,45 +798,30 @@ frontend_html = """
             padding: 0.15rem 0.5rem;
             border-radius: 999px;
         }
-        .trending-grid {
-            display: grid;
-            grid-template-columns: 1fr 1fr;
-            gap: 0.65rem;
+        .trending-list {
+            display: flex;
+            flex-direction: column;
+            gap: 0.5rem;
         }
-        .trend-card {
-            background: var(--card);
-            border: 1px solid #2a2f3d;
-            border-radius: 0.75rem;
-            overflow: hidden;
-            cursor: pointer;
-            transition: transform 0.15s, border-color 0.15s;
-            touch-action: manipulation;
+        .trending-list .playlist-item .play-hint {
+            color: var(--accent);
+            font-size: 0.85rem;
+            flex-shrink: 0;
         }
-        .trend-card:active { transform: scale(0.98); border-color: var(--accent); }
-        .trend-card img {
-            width: 100%;
-            aspect-ratio: 16/10;
-            object-fit: cover;
-            display: block;
-            background: #111;
+        .player-queue-section {
+            margin-top: 1rem;
         }
-        .trend-card .info { padding: 0.5rem; }
-        .trend-card .title {
-            font-size: 0.75rem;
-            font-weight: 600;
-            line-height: 1.3;
-            display: -webkit-box;
-            -webkit-line-clamp: 2;
-            -webkit-box-orient: vertical;
-            overflow: hidden;
+        .player-queue-section .section-title {
+            margin-bottom: 0.5rem;
         }
-        .trend-card .artist {
-            font-size: 0.65rem;
-            color: var(--muted);
-            margin-top: 0.2rem;
-            white-space: nowrap;
-            overflow: hidden;
-            text-overflow: ellipsis;
+        #player-queue-container {
+            max-height: 42dvh;
+            overflow-y: auto;
+            -webkit-overflow-scrolling: touch;
+        }
+        .player-card.compact-player .album-wrap {
+            max-width: 160px;
+            margin-bottom: 0.75rem;
         }
         .player-card {
             background: var(--card);
@@ -1042,7 +1027,7 @@ frontend_html = """
 <body>
 <div class="app-shell">
     <header class="app-header">
-        <h1>JamSync <span id="app-version" style="font-size:0.65rem;color:#6b7280;font-weight:400">v3.1</span></h1>
+        <h1>JamSync <span id="app-version" style="font-size:0.65rem;color:#6b7280;font-weight:400">v3.1.2</span></h1>
         <div class="sync-pill">
             <span id="sync-dot" class="sync-dot"></span>
             <span id="sync-status-text">Offline</span>
@@ -1052,22 +1037,25 @@ frontend_html = """
     <main class="app-main">
         <section id="tab-home" class="tab-panel active">
             <h2 class="section-title">
-                <span>Trending Now</span>
+                <span>Trending Playlist</span>
                 <span id="language-badge" class="lang-badge">EN</span>
             </h2>
-            <div id="trending-grid" class="trending-grid">
-                <div class="skeleton"></div><div class="skeleton"></div>
-                <div class="skeleton"></div><div class="skeleton"></div>
+            <p style="font-size:0.75rem;color:var(--muted);margin:-0.35rem 0 0.75rem">Tap any song to play instantly</p>
+            <div id="trending-grid" class="trending-list">
+                <div class="skeleton" style="height:56px"></div>
+                <div class="skeleton" style="height:56px"></div>
+                <div class="skeleton" style="height:56px"></div>
+                <div class="skeleton" style="height:56px"></div>
             </div>
             <div class="btn-row" style="margin-top:1rem">
                 <button id="play-random-button" class="action-btn btn-primary">
-                    <i class="fas fa-random"></i> Random Mix
+                    <i class="fas fa-random"></i> Play Random Songs
                 </button>
             </div>
         </section>
 
         <section id="tab-player" class="tab-panel">
-            <div class="player-card">
+            <div class="player-card compact-player">
                 <div class="album-wrap">
                     <img id="album-art" src="https://placehold.co/400x400/312e81/c7d2fe?text=JamSync" alt="Album Art">
                 </div>
@@ -1095,9 +1083,17 @@ frontend_html = """
                     <input type="range" id="volume-bar" value="100" min="0" max="100" style="flex:1">
                 </div>
                 <div class="btn-row">
-                    <button id="paste-youtube-button" class="action-btn btn-secondary"><i class="fab fa-youtube"></i> Paste Link</button>
+                    <button id="play-random-button-player" class="action-btn btn-primary"><i class="fas fa-random"></i> Random</button>
+                    <button id="paste-youtube-button" class="action-btn btn-secondary"><i class="fab fa-youtube"></i> Paste</button>
                     <button id="show-add-options-button" class="action-btn btn-secondary"><i class="fas fa-search"></i> Search</button>
                 </div>
+            </div>
+            <div class="player-queue-section">
+                <h2 class="section-title">
+                    <span>Queue</span>
+                    <button id="manage-playlist-button-player" class="action-btn btn-secondary" style="width:auto;padding:0.35rem 0.75rem;font-size:0.75rem">Clear</button>
+                </h2>
+                <ul id="player-queue-container" style="list-style:none;padding:0;margin:0"></ul>
             </div>
         </section>
 
@@ -1184,15 +1180,18 @@ frontend_html = """
         const artistName = document.getElementById('artist-name');
         const albumArt = document.getElementById('album-art');
         const playlistContainer = document.getElementById('playlist-container');
+        const playerQueueContainer = document.getElementById('player-queue-container');
         const nextButton = document.getElementById('next-button');
         const rewindButton = document.getElementById('rewind-button');
         const forwardButton = document.getElementById('forward-button');
         const autoplayToggle = document.getElementById('autoplay-toggle');
         const playRandomButton = document.getElementById('play-random-button');
+        const playRandomButtonPlayer = document.getElementById('play-random-button-player');
         const languageBadge = document.getElementById('language-badge');
         const pasteYoutubeButton = document.getElementById('paste-youtube-button');
         const showAddOptionsButton = document.getElementById('show-add-options-button');
         const managePlaylistButton = document.getElementById('manage-playlist-button');
+        const managePlaylistButtonPlayer = document.getElementById('manage-playlist-button-player');
         
         // Unified search elements
         const unifiedSearchModal = document.getElementById('unified-search-modal');
@@ -1897,10 +1896,11 @@ frontend_html = """
             }
         }
 
-        function renderPlaylist() {
-            playlistContainer.innerHTML = '';
+        function renderPlaylistToContainer(container, { showRemove = true } = {}) {
+            if (!container) return;
+            container.innerHTML = '';
             if (!currentPlaylist.length) {
-                playlistContainer.innerHTML = '<li class="empty-state">Queue is empty — pick from Trending</li>';
+                container.innerHTML = '<li class="empty-state">Queue is empty — pick from Trending</li>';
                 return;
             }
 
@@ -1917,9 +1917,9 @@ frontend_html = """
                         <p>${song.title}</p>
                         <span>${song.artist || 'YouTube'}</span>
                     </div>
-                    <button class="remove-song-button ctrl-btn" data-song-id="${song.id}" style="font-size:0.8rem"><i class="fas fa-times"></i></button>
+                    ${showRemove ? `<button class="remove-song-button ctrl-btn" data-song-id="${song.id}" style="font-size:0.8rem"><i class="fas fa-times"></i></button>` : ''}
                 `;
-                playlistContainer.appendChild(li);
+                container.appendChild(li);
 
                 li.addEventListener('click', (e) => {
                     if (e.target.closest('.remove-song-button')) return;
@@ -1929,12 +1929,17 @@ frontend_html = """
                 });
             });
 
-            document.querySelectorAll('.remove-song-button').forEach(btn => {
+            container.querySelectorAll('.remove-song-button').forEach(btn => {
                 btn.addEventListener('click', (e) => {
                     e.stopPropagation();
                     removeSongFromPlaylist(e.currentTarget.dataset.songId);
                 });
             });
+        }
+
+        function renderPlaylist() {
+            renderPlaylistToContainer(playlistContainer, { showRemove: true });
+            renderPlaylistToContainer(playerQueueContainer, { showRemove: true });
         }
 
         function addSongToPlaylist(song) {
@@ -1997,6 +2002,7 @@ frontend_html = """
                 renderPlaylist();
                 syncPlaylistWithServer();
                 await playSong(currentPlaylist[0]);
+                switchTab('player');
                 showToast(`Random ${data.language_label || lang.toUpperCase()} mix started`);
             } catch (error) {
                 showToast(error.message);
@@ -2066,48 +2072,42 @@ frontend_html = """
         async function loadTrending() {
             const lang = detectUserLanguage();
             updateLanguageBadge();
-            trendingGrid.innerHTML = '<div class="skeleton"></div><div class="skeleton"></div><div class="skeleton"></div><div class="skeleton"></div>';
+            trendingGrid.innerHTML = '<div class="skeleton" style="height:56px"></div><div class="skeleton" style="height:56px"></div><div class="skeleton" style="height:56px"></div><div class="skeleton" style="height:56px"></div>';
             try {
                 const controller = new AbortController();
                 const timer = setTimeout(() => controller.abort(), 45000);
-                const res = await fetch(`/youtube/trending?lang=${encodeURIComponent(lang)}&limit=12`, { signal: controller.signal });
+                const res = await fetch(`/youtube/trending?lang=${encodeURIComponent(lang)}&limit=15`, { signal: controller.signal });
                 clearTimeout(timer);
                 const data = await res.json();
                 trendingGrid.innerHTML = '';
                 if (!data.results || !data.results.length) {
-                    trendingGrid.innerHTML = '<p class="empty-state">No trending found. Tap Random Mix or Search.</p>';
+                    trendingGrid.innerHTML = '<p class="empty-state">No trending found. Tap Play Random Songs or Search.</p>';
                     return;
                 }
                 data.results.forEach(item => {
-                    const card = document.createElement('div');
-                    card.className = 'trend-card';
-                    const img = document.createElement('img');
-                    img.src = item.thumbnail || `https://i.ytimg.com/vi/${item.id}/hqdefault.jpg`;
-                    img.alt = '';
-                    img.loading = 'lazy';
-                    const info = document.createElement('div');
-                    info.className = 'info';
-                    const title = document.createElement('div');
-                    title.className = 'title';
-                    title.textContent = item.title || 'Unknown';
-                    const artist = document.createElement('div');
-                    artist.className = 'artist';
-                    artist.textContent = item.artist || 'YouTube';
-                    info.appendChild(title);
-                    info.appendChild(artist);
-                    card.appendChild(img);
-                    card.appendChild(info);
-                    card.addEventListener('click', async () => {
-                        const song = buildYouTubeSong(item, item.id || item.video_id);
+                    const row = document.createElement('div');
+                    row.className = 'playlist-item';
+                    const vid = item.id || item.video_id;
+                    row.innerHTML = `
+                        <img src="${item.thumbnail || `https://i.ytimg.com/vi/${vid}/hqdefault.jpg`}" alt="" loading="lazy">
+                        <div class="meta">
+                            <p>${item.title || 'Unknown'}</p>
+                            <span>${item.artist || 'YouTube'}</span>
+                        </div>
+                        <span class="play-hint"><i class="fas fa-play-circle"></i></span>
+                    `;
+                    row.addEventListener('click', async () => {
+                        const song = buildYouTubeSong(item, vid);
                         addSongToPlaylist(song);
                         currentSongIndex = currentPlaylist.length - 1;
                         await playSong(song);
+                        switchTab('player');
                     });
-                    trendingGrid.appendChild(card);
+                    trendingGrid.appendChild(row);
                 });
             } catch (e) {
                 console.error('loadTrending', e);
-                trendingGrid.innerHTML = '<p class="empty-state">Trending slow to load. Try Random Mix or Search.</p>';
+                trendingGrid.innerHTML = '<p class="empty-state">Trending slow to load. Try Play Random Songs or Search.</p>';
             }
         }
         
@@ -2286,6 +2286,7 @@ frontend_html = """
         });
 
         playRandomButton.addEventListener('click', playRandomByLanguage);
+        if (playRandomButtonPlayer) playRandomButtonPlayer.addEventListener('click', playRandomByLanguage);
         pasteYoutubeButton.addEventListener('click', async () => {
             const link = prompt('Paste a YouTube URL or video ID:');
             if (!link) return;
@@ -2298,6 +2299,7 @@ frontend_html = """
             switchTab('player');
         });
         managePlaylistButton.addEventListener('click', toggleManagePlaylist);
+        if (managePlaylistButtonPlayer) managePlaylistButtonPlayer.addEventListener('click', toggleManagePlaylist);
         showAddOptionsButton.addEventListener('click', openUnifiedSearchModal);
 
         // Unified search event listeners

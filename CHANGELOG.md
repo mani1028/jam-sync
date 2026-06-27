@@ -1,5 +1,11 @@
 # Changelog
 
+## 2026-06-27 — v3.1.2 (UI + jam hotfix)
+
+- **Trending tab** — scrollable playlist list; tap any row to play
+- **Player tab** — queue shown below controls; Play Random Songs button kept
+- **Jam fix** — `active_jams` restored (required for Start Jam / `/create-jam`)
+
 ## 2026-06-27 — v3.1.1 (hotfix)
 
 - **Restored** `active_jams` in-memory store (accidentally removed in v3.1.0 — broke `/health` and jam rooms)
