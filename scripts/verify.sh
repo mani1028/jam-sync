@@ -1,30 +1,23 @@
 #!/usr/bin/env bash
-# Quick check: are you running JamSync v3.1+ (not the old Synq/stream build)?
 set -euo pipefail
-BASE="${1:-http://localhost:8000}"
-echo "Checking $BASE ..."
+base="${1:-http://localhost:8000}"
 
-version_json=$(curl -fsS "$BASE/version" 2>/dev/null) || {
-  echo "FAIL: /version not found — you are on OLD code (Synq / stream API)."
-  echo "  Fix: git pull origin main && pip install -r requirements.txt && restart server"
-  echo "  Render: Manual Deploy from branch main, then re-check $BASE/version"
-  exit 1
-}
+version=$(curl -fsS "$base/version")
+[[ "$version" == *'"sync":"authoritative-v1"'* ]]
+html=$(curl -fsS "$base/")
+[[ "$html" == *'tab-library'* && "$html" == *'player-bar'* && "$html" == *'tab-jam'* && "$html" == *'data-tab="search"'* ]]
+for asset in /assets/player.css /assets/player.js /assets/library.js /assets/sync.js /assets/storage_cache.js /assets/rotation.webp /sw.js; do
+    curl -fsS "$base$asset" -o /dev/null
+done
+html=$(curl -fsS "$base/")
+[[ "$html" == *'data-mode-select'* && "$html" == *'storage_cache.js'* && "$html" == *'low-data-toggle'* ]]
 
-echo "$version_json" | grep -q '"3\.1' || {
-  echo "FAIL: unexpected version: $version_json"
-  exit 1
-}
+# Room create + join-by-code smoke
+create=$(curl -fsS "$base/create-jam?name=VerifyHost")
+jam_id=$(python3 -c 'import json,sys; print(json.load(sys.stdin)["jam_id"])' <<<"$create")
+code=$(python3 -c 'import json,sys; print(json.load(sys.stdin)["code"])' <<<"$create")
+curl -fsS "$base/join-jam?code=$code" | grep -q "$jam_id"
+curl -fsS "$base/get-jam-playlist/$jam_id" | grep -q '"playlist"'
+curl -fsS "$base/health" | grep -q '"status":"ok"'
 
-html=$(curl -fsS "$BASE/")
-echo "$html" | grep -q 'tab-home' || {
-  echo "FAIL: page missing new UI (tab-home). Hard-refresh browser or redeploy."
-  exit 1
-}
-echo "$html" | grep -q 'getYouTubeStream' && {
-  echo "FAIL: page still contains getYouTubeStream (old broken stream code)."
-  exit 1
-}
-
-echo "OK: JamSync v3.1+ — iframe playback, no /youtube/stream"
-echo "$version_json"
+printf 'JamSync player, sync assets, rooms, and health checks passed.\n%s\n' "$version"

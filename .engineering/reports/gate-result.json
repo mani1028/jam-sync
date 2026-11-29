@@ -1,0 +1,99 @@
+{
+  "schema_version": 1,
+  "stage": "change",
+  "outcome": "CONFIGURED_CHECKS_PASSED",
+  "timestamp": "2026-11-29T20:26:47.244867+00:00",
+  "source": {
+    "sha256": "283e383f080b83d4c2b573e1e62ef2ad44b351c285f98a3d0024a5a172890170",
+    "commit": "53e5687748145ddde8dc82f8944f3bc0df27c49d",
+    "scope": "git tracked and non-ignored untracked files; ignored runtime inputs are outside scope"
+  },
+  "manifest_sha256": "087ba802be4023d4168b375d4e721f5ebd84f321b92a598ab0ad3aaff16f2e0a",
+  "checks": [
+    {
+      "id": "lint",
+      "category": "lint",
+      "status": "PASS",
+      "exit_code": 0,
+      "duration_seconds": 0.037
+    },
+    {
+      "id": "static_analysis",
+      "category": "static_analysis",
+      "status": "PASS",
+      "exit_code": 0,
+      "duration_seconds": 0.027
+    },
+    {
+      "id": "tests",
+      "category": "tests",
+      "status": "PASS",
+      "exit_code": 0,
+      "duration_seconds": 0.347
+    },
+    {
+      "id": "secret_scan",
+      "category": "secret_scan",
+      "status": "PASS",
+      "exit_code": 0,
+      "duration_seconds": 0.103
+    },
+    {
+      "id": "dependency_scan",
+      "category": "dependency_scan",
+      "status": "PASS",
+      "exit_code": 0,
+      "duration_seconds": 0.194
+    },
+    {
+      "id": "security_scan",
+      "category": "security_scan",
+      "status": "PASS",
+      "exit_code": 0,
+      "duration_seconds": 0.285
+    },
+    {
+      "id": "build",
+      "category": "build",
+      "status": "PASS",
+      "exit_code": 0,
+      "duration_seconds": 0.295
+    },
+    {
+      "id": "authorization",
+      "category": "authorization",
+      "status": "PASS",
+      "exit_code": 0,
+      "duration_seconds": 0.095
+    },
+    {
+      "id": "database",
+      "category": "database",
+      "status": "NOT_APPLICABLE",
+      "reason": "No managed database; rooms are in-memory and library data is browser IndexedDB only."
+    },
+    {
+      "id": "workflow",
+      "category": "workflow",
+      "status": "PASS",
+      "exit_code": 0,
+      "duration_seconds": 0.085
+    },
+    {
+      "id": "accessibility",
+      "category": "accessibility",
+      "status": "PASS",
+      "exit_code": 0,
+      "duration_seconds": 0.028
+    }
+  ],
+  "review": {
+    "status": "NOT_REQUIRED_FOR_CHANGE_STAGE"
+  },
+  "blockers": [],
+  "limitations": [
+    "No zero-vulnerability guarantee; test/scanner quality is not verified.",
+    "Ignored runtime inputs/provider state are not fingerprinted.",
+    "Local records/commands are editable; use protected trusted CI."
+  ]
+}

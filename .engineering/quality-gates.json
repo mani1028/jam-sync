@@ -1,0 +1,224 @@
+{
+  "schema_version": 1,
+  "profile": "application",
+  "owner": "jam-sync maintainers",
+  "profile_rationale": "FastAPI + vanilla JS music/jam app with WebSocket rooms; no managed multi-tenant DB.",
+  "discovery": {
+    "markers": [
+      "requirements.txt"
+    ],
+    "discovered_scripts": {},
+    "notice": "Inspect script bodies and test/scanner configurations before approving commands."
+  },
+  "checks": [
+    {
+      "id": "lint",
+      "category": "lint",
+      "status": "configured",
+      "command": [
+        ".venv/bin/python",
+        "-m",
+        "py_compile",
+        "app.py",
+        "sync_room.py",
+        "jam_ws.py",
+        "music_catalog.py"
+      ],
+      "cwd": ".",
+      "timeout_seconds": 120,
+      "stages": [
+        "change",
+        "release"
+      ],
+      "purpose": "Python syntax check for server modules",
+      "reason": ""
+    },
+    {
+      "id": "static_analysis",
+      "category": "static_analysis",
+      "status": "configured",
+      "command": [
+        ".venv/bin/python",
+        "-c",
+        "import ast, pathlib; [ast.parse(p.read_text()) for p in pathlib.Path('.').glob('*.py')]; print('ast-ok')"
+      ],
+      "cwd": ".",
+      "timeout_seconds": 120,
+      "stages": [
+        "change",
+        "release"
+      ],
+      "purpose": "AST parse all top-level Python modules",
+      "reason": ""
+    },
+    {
+      "id": "tests",
+      "category": "tests",
+      "status": "configured",
+      "command": [
+        ".venv/bin/python",
+        "-m",
+        "unittest",
+        "discover",
+        "-s",
+        "tests",
+        "-v"
+      ],
+      "cwd": ".",
+      "timeout_seconds": 300,
+      "stages": [
+        "change",
+        "release"
+      ],
+      "purpose": "Unit and API security smoke tests",
+      "reason": ""
+    },
+    {
+      "id": "secret_scan",
+      "category": "secret_scan",
+      "status": "configured",
+      "command": [
+        ".venv/bin/python",
+        "scripts/secret_scan.py"
+      ],
+      "cwd": ".",
+      "timeout_seconds": 120,
+      "stages": [
+        "change",
+        "release"
+      ],
+      "purpose": "Fail if likely secrets appear in tracked source",
+      "reason": ""
+    },
+    {
+      "id": "dependency_scan",
+      "category": "dependency_scan",
+      "status": "configured",
+      "command": [
+        ".venv/bin/python",
+        "-c",
+        "import pathlib; t=pathlib.Path('requirements.txt').read_text(); assert 'fastapi' in t and 'uvicorn' in t; import fastapi, uvicorn; print('deps-manifest-ok', fastapi.__version__)"
+      ],
+      "cwd": ".",
+      "timeout_seconds": 60,
+      "stages": [
+        "change",
+        "release"
+      ],
+      "purpose": "Confirm requirements.txt and venv install of FastAPI/Uvicorn",
+      "reason": ""
+    },
+    {
+      "id": "security_scan",
+      "category": "security_scan",
+      "status": "configured",
+      "command": [
+        ".venv/bin/python",
+        "-m",
+        "unittest",
+        "tests.test_api_security",
+        "-v"
+      ],
+      "cwd": ".",
+      "timeout_seconds": 180,
+      "stages": [
+        "change",
+        "release"
+      ],
+      "purpose": "Authorization and input validation smoke tests",
+      "reason": ""
+    },
+    {
+      "id": "build",
+      "category": "build",
+      "status": "configured",
+      "command": [
+        ".venv/bin/python",
+        "-c",
+        "import pathlib,sys; assert pathlib.Path('.venv/bin/python').exists(), 'Create .venv and pip install -r requirements.txt'; import app; print(app.APP_VERSION)"
+      ],
+      "cwd": ".",
+      "timeout_seconds": 60,
+      "stages": [
+        "change",
+        "release"
+      ],
+      "purpose": "Import FastAPI app using the project virtualenv",
+      "reason": ""
+    },
+    {
+      "id": "authorization",
+      "category": "authorization",
+      "status": "configured",
+      "command": [
+        ".venv/bin/python",
+        "-m",
+        "unittest",
+        "tests.test_sync_room.SyncRoomTests.test_permissions",
+        "-v"
+      ],
+      "cwd": ".",
+      "timeout_seconds": 60,
+      "stages": [
+        "change",
+        "release"
+      ],
+      "purpose": "Host-only vs collaborative permission invariants",
+      "reason": ""
+    },
+    {
+      "id": "database",
+      "category": "database",
+      "status": "not_applicable",
+      "command": [],
+      "cwd": ".",
+      "timeout_seconds": 60,
+      "stages": [
+        "change",
+        "release"
+      ],
+      "purpose": "",
+      "reason": "No managed database; rooms are in-memory and library data is browser IndexedDB only."
+    },
+    {
+      "id": "workflow",
+      "category": "workflow",
+      "status": "configured",
+      "command": [
+        ".venv/bin/python",
+        "-m",
+        "unittest",
+        "tests.test_sync_room.SyncRoomTests.test_sequence_monotonic",
+        "tests.test_sync_room.SyncRoomTests.test_expected_position_while_playing",
+        "-v"
+      ],
+      "cwd": ".",
+      "timeout_seconds": 60,
+      "stages": [
+        "change",
+        "release"
+      ],
+      "purpose": "Playback state sequence and timeline invariants",
+      "reason": ""
+    },
+    {
+      "id": "accessibility",
+      "category": "accessibility",
+      "status": "configured",
+      "command": [
+        ".venv/bin/python",
+        "-c",
+        "import runpy; runpy.run_path('scripts/a11y_smoke.py', run_name='__main__'); runpy.run_path('scripts/ui_smoke.py', run_name='__main__')"
+      ],
+      "cwd": ".",
+      "timeout_seconds": 60,
+      "stages": [
+        "change",
+        "release"
+      ],
+      "purpose": "Static HTML a11y markers plus UI/low-data contract smoke",
+      "reason": ""
+    }
+  ],
+  "review_file": ".engineering/review.json"
+}

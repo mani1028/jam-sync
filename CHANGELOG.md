@@ -1,5 +1,20 @@
 # Changelog
 
+## 2026-11-30 — v4.1.0 (low-data architecture)
+
+- Solo / Jam-lite / Jam-full bandwidth modes + Settings data controls
+- Honest sync UI (RTT, median drift, YouTube best-effort label)
+- Bounded artwork/metadata cache with storage usage + clear cache
+- Architecture doc; UI smoke contracts; quality gates use project venv
+
+## 2026-11-30 — v4.0.0 (authoritative sync + premium shell)
+
+- Authoritative room playback state with NTP-style clock sync, scheduled play/seek, sequences
+- Drift correction (rate/seek) for HTML5 audio; best-effort thresholds for YouTube embeds
+- Jam rooms: codes, invite tokens, host transfer, collaborative/host-only permissions, rate limits
+- UI: Home / Search / Jam / Library, compact dark tokens, Media Session, sleep timer, PWA shell v4
+- Tests, quality gates, Render/env docs; see `docs/LIMITATIONS.md`
+
 ## 2026-06-27 — v3.2.3 (sync latency + UI stability)
 
 - Faster jam sync: 1s updates, play/pause immediate, latency-adjusted position

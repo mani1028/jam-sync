@@ -11,3 +11,11 @@ services:
     envVars:
       - key: PYTHON_VERSION
         value: "3.12.0"
+      - key: CORS_ORIGINS
+        sync: false
+      - key: YOUTUBE_DATA_API_KEY
+        sync: false
+      - key: JAMENDO_CLIENT_ID
+        sync: false
+      - key: AUDIUS_API_KEY
+        sync: false

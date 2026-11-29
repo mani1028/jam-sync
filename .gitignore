@@ -3,3 +3,6 @@ __pycache__/
 .env
 .venv/
 venv/
+
+# Image generation source files. Optimized assets are committed under web/.
+generated_images/
