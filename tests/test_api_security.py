@@ -46,6 +46,10 @@ class ApiSecurityTests(unittest.TestCase):
         r = self.client.get("/music/playlist", params={"link": "http://evil.example/x"})
         self.assertEqual(r.status_code, 400)
 
+    def test_playlist_import_rejects_empty(self):
+        r = self.client.post("/music/playlists/import", json={"text": "hello world"})
+        self.assertEqual(r.status_code, 400)
+
     def test_trending_rejects_unknown_source(self):
         r = self.client.get("/music/trending", params={"source": "spotify"})
         self.assertEqual(r.status_code, 400)

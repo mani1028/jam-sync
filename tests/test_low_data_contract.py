@@ -21,8 +21,10 @@ class LowDataContractTests(unittest.TestCase):
     def test_storage_cache_bounds(self):
         js = (ROOT / "web" / "storage_cache.js").read_text(encoding="utf-8")
         self.assertIn("10 * 1024 * 1024", js)
-        self.assertIn("2 * 1024 * 1024", js)
+        self.assertIn("4 * 1024 * 1024", js)
         self.assertIn("evictLru", js)
+        self.assertIn("putPlaylist", js)
+        self.assertIn("putStreamUrl", js)
 
     def test_architecture_doc(self):
         doc = (ROOT / "docs" / "ARCHITECTURE.md").read_text(encoding="utf-8")

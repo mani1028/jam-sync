@@ -11,11 +11,11 @@
     <link rel="dns-prefetch" href="https://creatornode.audius.co">
     <link rel="dns-prefetch" href="https://archive.org">
     <link rel="preconnect" href="https://api.audius.co" crossorigin>
-    <link rel="stylesheet" href="/assets/player.css?v=4.3.0">
-    <script defer src="/assets/sync.js?v=4.3.0"></script>
-    <script defer src="/assets/storage_cache.js?v=4.3.0"></script>
-    <script defer src="/assets/player.js?v=4.3.0"></script>
-    <script defer src="/assets/library.js?v=4.3.0"></script>
+    <link rel="stylesheet" href="/assets/player.css?v=4.3.2">
+    <script defer src="/assets/sync.js?v=4.3.2"></script>
+    <script defer src="/assets/storage_cache.js?v=4.3.2"></script>
+    <script defer src="/assets/player.js?v=4.3.2"></script>
+    <script defer src="/assets/library.js?v=4.3.2"></script>
 </head>
 <body>
     <div class="app-shell" data-view="home">
@@ -212,6 +212,19 @@
                     <h1 id="queue-title" class="page-title">Queue</h1>
                     <button type="button" id="manage-playlist-button" class="text-btn">Clear</button>
                 </div>
+
+                <div class="playlist-tools">
+                    <button type="button" id="create-playlist-btn" class="action-btn btn-secondary">New playlist</button>
+                    <button type="button" id="import-playlists-btn" class="action-btn btn-primary">Import YouTube</button>
+                    <button type="button" id="save-queue-playlist-btn" class="text-btn">Save queue</button>
+                </div>
+
+                <div id="saved-playlists-panel" class="saved-playlists" hidden>
+                    <div class="section-heading"><h2>Playlists</h2></div>
+                    <ul id="saved-playlists-list" class="queue-list"></ul>
+                </div>
+
+                <div class="section-heading rail-gap"><h2>Now playing queue</h2></div>
                 <ul id="playlist-container" class="queue-list queue-page-list"></ul>
             </section>
         </main>
@@ -329,6 +342,32 @@
             <label class="field-inline"><input type="checkbox" id="jam-private"> Private room</label>
             <p class="muted">3–20 letters, numbers, spaces, hyphens, or underscores.</p>
             <button class="action-btn btn-primary" type="submit" id="jam-name-submit">Start jam</button>
+        </form>
+    </dialog>
+
+    <dialog id="playlist-create-dialog" aria-labelledby="playlist-create-title">
+        <div class="section-heading">
+            <h2 id="playlist-create-title">New playlist</h2>
+            <button type="button" id="close-playlist-create" class="ctrl-btn" aria-label="Close"><i class="fa-times"></i></button>
+        </div>
+        <form id="playlist-create-form" class="jam-name-form">
+            <label for="playlist-name-input">Name</label>
+            <input type="text" id="playlist-name-input" maxlength="60" required placeholder="Telugu hits" autocomplete="off">
+            <button class="action-btn btn-primary" type="submit">Create</button>
+        </form>
+    </dialog>
+
+    <dialog id="playlist-import-dialog" aria-labelledby="playlist-import-title">
+        <div class="section-heading">
+            <h2 id="playlist-import-title">Import playlists</h2>
+            <button type="button" id="close-playlist-import" class="ctrl-btn" aria-label="Close"><i class="fa-times"></i></button>
+        </div>
+        <form id="playlist-import-form" class="jam-name-form">
+            <label for="playlist-import-text">YouTube playlist links</label>
+            <textarea id="playlist-import-text" rows="5" maxlength="8000" placeholder="Paste one or more links (one per line)&#10;https://www.youtube.com/playlist?list=…&#10;https://music.youtube.com/playlist?list=…"></textarea>
+            <p class="muted">Fetches up to 8 playlists in parallel. Also works with Audius / Jamendo links.</p>
+            <p id="playlist-import-status" class="muted" hidden></p>
+            <button class="action-btn btn-primary" type="submit" id="playlist-import-submit">Import</button>
         </form>
     </dialog>
 

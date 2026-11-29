@@ -1,6 +1,7 @@
 # app.py
 import os
 import re
+import json
 import time
 import logging
 import random
@@ -273,13 +274,17 @@ def song_from_video_id(video_id: str, title: str = "YouTube Track", artist: str 
         "source": "youtube",
     }
 
-def youtube_data_api_items(resource: str, params: dict) -> list:
+def youtube_data_api_response(resource: str, params: dict) -> dict:
     request = Request(
         f"https://www.googleapis.com/youtube/v3/{resource}?{urlencode(params)}",
         headers={"X-Goog-Api-Key": YOUTUBE_DATA_API_KEY},
     )
-    with urlopen(request, timeout=7) as response:
-        return json.load(response).get("items", [])
+    with urlopen(request, timeout=8) as response:
+        return json.load(response)
+
+
+def youtube_data_api_items(resource: str, params: dict) -> list:
+    return youtube_data_api_response(resource, params).get("items", [])
 
 
 def search_youtube_data_api(query: str, count: int) -> list:
@@ -444,28 +449,90 @@ async def join_jam_info(code: str = Query(..., min_length=4, max_length=12)):
     }
 
 
+def youtube_playlist_title(playlist_id: str) -> str:
+    if not YOUTUBE_DATA_API_KEY:
+        return "YouTube playlist"
+    try:
+        items = youtube_data_api_items("playlists", {
+            "part": "snippet",
+            "id": playlist_id,
+            "maxResults": 1,
+        })
+        title = (items[0].get("snippet") or {}).get("title") if items else None
+        return unescape(title) if title else "YouTube playlist"
+    except Exception:
+        return "YouTube playlist"
+
+
 def youtube_playlist(playlist_id: str) -> list:
     if YOUTUBE_DATA_API_KEY:
-        items = youtube_data_api_items("playlistItems", {
-            "part": "snippet,contentDetails",
-            "playlistId": playlist_id, "maxResults": music_catalog.PLAYLIST_LIMIT,
-        })
         results = []
-        for item in items:
-            snippet = item.get("snippet", {})
-            video_id = item.get("contentDetails", {}).get("videoId")
-            title = snippet.get("title", "")
-            if video_id and title and title not in {"Private video", "Deleted video"}:
-                results.append(song_from_video_id(video_id, unescape(title),
-                                                  unescape(snippet.get("videoOwnerChannelTitle", "YouTube"))))
+        page_token = None
+        while len(results) < music_catalog.PLAYLIST_LIMIT:
+            params = {
+                "part": "snippet,contentDetails",
+                "playlistId": playlist_id,
+                "maxResults": min(50, music_catalog.PLAYLIST_LIMIT - len(results)),
+            }
+            if page_token:
+                params["pageToken"] = page_token
+            try:
+                payload = youtube_data_api_response("playlistItems", params)
+            except Exception:
+                break
+            items = payload.get("items") or []
+            if not items:
+                break
+            for item in items:
+                snippet = item.get("snippet", {})
+                video_id = item.get("contentDetails", {}).get("videoId")
+                title = snippet.get("title", "")
+                if video_id and title and title not in {"Private video", "Deleted video"}:
+                    results.append(song_from_video_id(
+                        video_id,
+                        unescape(title),
+                        unescape(snippet.get("videoOwnerChannelTitle", "YouTube")),
+                    ))
+                if len(results) >= music_catalog.PLAYLIST_LIMIT:
+                    break
+            page_token = payload.get("nextPageToken")
+            if not page_token:
+                break
         return results
-    options = {**YDL_OPTS, "noplaylist": False, "playlistend": music_catalog.PLAYLIST_LIMIT}
+    options = {
+        **YDL_OPTS,
+        "noplaylist": False,
+        "playlistend": music_catalog.PLAYLIST_LIMIT,
+        "extract_flat": "in_playlist",
+        "skip_download": True,
+    }
     with yt_dlp.YoutubeDL(options) as ydl:
         info = ydl.extract_info(f"https://www.youtube.com/playlist?list={playlist_id}", download=False)
     if not info:
         raise ValueError("YouTube playlist unavailable")
     return [song for item in info.get("entries", []) if item
             if (song := format_youtube_entry(item, strict=False))]
+
+
+def fetch_playlist_bundle(source: str, identifier: str) -> dict:
+    if source == "youtube":
+        results = youtube_playlist(identifier)
+        title = youtube_playlist_title(identifier)
+        return {
+            "source": source,
+            "id": identifier,
+            "title": title,
+            "results": results,
+            "count": len(results),
+        }
+    results = music_catalog.import_playlist(source, identifier)
+    return {
+        "source": source,
+        "id": identifier,
+        "title": f"{source.title()} playlist",
+        "results": results,
+        "count": len(results),
+    }
 
 
 async def catalog_results(key, operation, *args):
@@ -595,10 +662,75 @@ async def music_playlist(link: str = Query(..., min_length=1, max_length=1000)):
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
     require_jamendo_key(source)
-    key = f"playlist:{source}:{identifier}"
-    if source == "youtube":
-        return await catalog_results(key, youtube_playlist, identifier)
-    return await catalog_results(key, music_catalog.import_playlist, source, identifier)
+    key = f"playlist:bundle:{source}:{identifier}"
+    cached = cache_get(key)
+    if cached is not None:
+        return cached
+    try:
+        loop = asyncio.get_running_loop()
+        bundle = await asyncio.wait_for(
+            loop.run_in_executor(_ytdl_executor, fetch_playlist_bundle, source, identifier),
+            timeout=16,
+        )
+    except Exception as exc:
+        logger.warning("Playlist fetch failed (%s)", type(exc).__name__)
+        raise HTTPException(502, "Could not read that playlist. Try again shortly.") from exc
+    cache_set(key, bundle)
+    return bundle
+
+
+@app.post("/music/playlists/import")
+async def music_playlists_import(payload: dict):
+    """Import one or many playlist links in parallel (YouTube / Audius / Jamendo)."""
+    raw = payload.get("text") or payload.get("links") or ""
+    if isinstance(raw, list):
+        text = "\n".join(str(item) for item in raw)
+    else:
+        text = str(raw)
+    if len(text) > 8000:
+        raise HTTPException(400, "Paste fewer playlist links.")
+    refs = music_catalog.extract_playlist_links(text, limit=8)
+    if not refs:
+        raise HTTPException(400, "Paste YouTube, Audius, or Jamendo playlist links (one per line).")
+
+    async def one(ref: dict) -> dict:
+        source, identifier, link = ref["source"], ref["identifier"], ref["link"]
+        if source == "jamendo":
+            try:
+                require_jamendo_key(source)
+            except HTTPException as exc:
+                return {"link": link, "source": source, "id": identifier, "error": exc.detail, "results": [], "count": 0}
+        key = f"playlist:bundle:{source}:{identifier}"
+        cached = cache_get(key)
+        if cached is not None:
+            return {**cached, "link": link, "error": None}
+        try:
+            loop = asyncio.get_running_loop()
+            bundle = await asyncio.wait_for(
+                loop.run_in_executor(_ytdl_executor, fetch_playlist_bundle, source, identifier),
+                timeout=16,
+            )
+            cache_set(key, bundle)
+            return {**bundle, "link": link, "error": None}
+        except Exception as exc:
+            logger.warning("Playlist import failed for %s (%s)", source, type(exc).__name__)
+            return {
+                "link": link,
+                "source": source,
+                "id": identifier,
+                "title": None,
+                "results": [],
+                "count": 0,
+                "error": "Could not fetch this playlist",
+            }
+
+    playlists = await asyncio.gather(*(one(ref) for ref in refs))
+    ok = sum(1 for item in playlists if item.get("count"))
+    return {
+        "playlists": playlists,
+        "imported": ok,
+        "requested": len(refs),
+    }
 
 @app.get("/youtube/search")
 async def youtube_search(query: str = Query(..., min_length=1, max_length=240)):

@@ -200,6 +200,31 @@ i[class*="fa-"] {
     display: flex; align-items: center; justify-content: space-between;
     gap: 12px; margin-bottom: 10px; flex-wrap: wrap;
 }
+.playlist-tools {
+    display: flex; flex-wrap: wrap; gap: 8px; align-items: center;
+    margin-bottom: 14px;
+}
+.saved-playlists { margin-bottom: 8px; }
+.saved-playlist-row {
+    display: flex; align-items: center; gap: 8px;
+    min-height: 56px; padding: 8px 4px; border-radius: 8px;
+}
+.saved-playlist-row:hover { background: var(--elevated); }
+.saved-playlist-meta { min-width: 0; flex: 1; }
+.saved-playlist-meta strong {
+    display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+    font-size: 14px; font-weight: 650;
+}
+.saved-playlist-meta small {
+    display: block; color: var(--muted); font-size: 12px; margin-top: 2px;
+}
+.saved-playlist-actions { display: flex; gap: 4px; flex: none; }
+#playlist-import-text {
+    width: 100%; min-height: 110px; resize: vertical;
+    padding: 10px 12px; border-radius: 8px;
+    border: 1px solid var(--border); background: var(--surface); color: var(--text);
+    font: inherit; line-height: 1.4;
+}
 .page-heading .page-title { margin-bottom: 0; }
 .page-sub { display: none; }
 .queue-page-list .playlist-item {

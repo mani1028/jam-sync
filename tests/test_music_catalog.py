@@ -92,6 +92,22 @@ class MusicCatalogTests(unittest.TestCase):
         }]
         self.assertEqual(list(music_catalog.jamendo_tracks(items)), [])
 
+    def test_extract_multiple_youtube_playlist_links(self):
+        text = """
+        https://www.youtube.com/playlist?list=PLabc1234567890xyz
+        https://music.youtube.com/playlist?list=PLdef9876543210xyz
+        PLabc1234567890xyz
+        not-a-playlist
+        """
+        refs = music_catalog.extract_playlist_links(text, limit=8)
+        self.assertEqual(len(refs), 2)
+        self.assertTrue(all(r["source"] == "youtube" for r in refs))
+
+    def test_parse_bare_youtube_playlist_id(self):
+        source, identifier = music_catalog.parse_playlist_link("PLabcDEF1234567890")
+        self.assertEqual(source, "youtube")
+        self.assertEqual(identifier, "PLabcDEF1234567890")
+
 
 if __name__ == "__main__":
     unittest.main()

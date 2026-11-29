@@ -219,10 +219,18 @@ async function fetchJson(url, opts = {}) {
         const controller = new AbortController();
         const timer = setTimeout(() => controller.abort(), timeoutMs);
         try {
-            const res = await fetch(url, { signal: controller.signal });
+            const init = { signal: controller.signal, method: opts.method || 'GET' };
+            if (opts.body != null) {
+                init.headers = { 'Content-Type': 'application/json', ...(opts.headers || {}) };
+                init.body = typeof opts.body === 'string' ? opts.body : JSON.stringify(opts.body);
+            } else if (opts.headers) {
+                init.headers = opts.headers;
+            }
+            const res = await fetch(url, init);
             if (!res.ok) {
                 const body = await res.json().catch(() => null);
-                throw new Error(typeof body?.detail === 'string' ? body.detail : 'HTTP ' + res.status);
+                const detail = body?.detail;
+                throw new Error(typeof detail === 'string' ? detail : 'HTTP ' + res.status);
             }
             return await res.json();
         } catch (err) {
@@ -859,14 +867,27 @@ function streamUrl(song) {
 
 function rememberStreamUrl(songId, url) {
     if (!songId || !url) return;
-    streamUrlCache.set(songId, { url, expires: Date.now() + 120000 });
+    streamUrlCache.set(songId, { url, expires: Date.now() + 6 * 60 * 60 * 1000 });
+    window.JamSyncStorage?.putStreamUrl?.(songId, url).catch(() => {});
 }
 
 async function resolveStreamUrl(song) {
     if (!isStreamTrack(song)) return null;
-    if (song.source === 'jamendo') return streamUrl(song);
+    if (song.source === 'jamendo' || song.source === 'archive') {
+        const url = streamUrl(song);
+        rememberStreamUrl(song.id, url);
+        return url;
+    }
     const hit = streamUrlCache.get(song.id);
     if (hit && hit.expires > Date.now()) return hit.url;
+    try {
+        const cached = await window.JamSyncStorage?.getStreamUrl?.(song.id);
+        if (cached) {
+            streamUrlCache.set(song.id, { url: cached, expires: Date.now() + 6 * 60 * 60 * 1000 });
+            song.audio_url = cached;
+            return cached;
+        }
+    } catch { /* ignore */ }
     try {
         const data = await fetchJson('/music/stream-url?id=' + encodeURIComponent(song.id), {
             retries: 0,
@@ -879,6 +900,25 @@ async function resolveStreamUrl(song) {
         }
     } catch { /* Browser can follow the API redirect. */ }
     return streamUrl(song);
+}
+
+async function cacheTracksForPlayback(tracks) {
+    const list = (tracks || []).slice(0, 40);
+    for (const item of list) {
+        const song = normalizeSong(item);
+        if (!song?.id) continue;
+        try {
+            await window.JamSyncStorage?.putTrackCache?.(song);
+        } catch { /* ignore */ }
+        if (isStreamTrack(song)) {
+            // Resolve + warm in background so Play is instant next time.
+            resolveStreamUrl(song).then((url) => {
+                if (url) warmStream({ ...song, audio_url: url });
+            }).catch(() => warmStream(song));
+        } else {
+            warmStream(song);
+        }
+    }
 }
 
 function trimWarmProbes(max = 14) {
@@ -2085,6 +2125,198 @@ function addSongToPlaylist(song) {
     return addSongsToPlaylist([song]) > 0;
 }
 
+const SAVED_PLAYLISTS_KEY = 'jamsync-named-playlists';
+let namedPlaylistsCache = null;
+
+function loadNamedPlaylists() {
+    if (namedPlaylistsCache) return namedPlaylistsCache;
+    try {
+        const raw = JSON.parse(localStorage.getItem(SAVED_PLAYLISTS_KEY) || '[]');
+        namedPlaylistsCache = Array.isArray(raw) ? raw : [];
+    } catch {
+        namedPlaylistsCache = [];
+    }
+    return namedPlaylistsCache;
+}
+
+function persistNamedPlaylists(list) {
+    const trimmed = (list || []).slice(0, 40).map((pl) => ({
+        id: pl.id,
+        name: String(pl.name || 'Playlist').slice(0, 80),
+        source: pl.source || 'manual',
+        externalId: pl.externalId || null,
+        updatedAt: pl.updatedAt || Date.now(),
+        tracks: (pl.tracks || []).slice(0, 80).map((t) => {
+            const song = normalizeSong(t);
+            return slimSong(song) || song;
+        }).filter(Boolean),
+    }));
+    namedPlaylistsCache = trimmed;
+    try { localStorage.setItem(SAVED_PLAYLISTS_KEY, JSON.stringify(trimmed)); } catch { /* quota */ }
+    // Durable cache for instant replay across sessions.
+    trimmed.forEach((pl) => {
+        window.JamSyncStorage?.putPlaylist?.(pl).catch(() => {});
+    });
+    return trimmed;
+}
+
+function saveNamedPlaylist(name, tracks, meta = {}) {
+    const list = loadNamedPlaylists().slice();
+    const id = meta.id || (`pl_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`);
+    const existing = meta.replaceId ? list.findIndex((p) => p.id === meta.replaceId) : -1;
+    const normalizedTracks = (tracks || []).map((t) => {
+        const song = normalizeSong(t);
+        return slimSong(song) || song;
+    }).filter(Boolean);
+    const entry = {
+        id,
+        name: String(name || 'Playlist').trim().slice(0, 80) || 'Playlist',
+        source: meta.source || 'manual',
+        externalId: meta.externalId || null,
+        updatedAt: Date.now(),
+        tracks: normalizedTracks,
+    };
+    if (existing >= 0) list[existing] = entry;
+    else list.unshift(entry);
+    persistNamedPlaylists(list);
+    cacheTracksForPlayback(normalizedTracks);
+    return entry;
+}
+
+function deleteNamedPlaylist(id) {
+    persistNamedPlaylists(loadNamedPlaylists().filter((p) => p.id !== id));
+    window.JamSyncStorage?.deletePlaylist?.(id).catch(() => {});
+}
+
+async function hydratePlaylistsFromCache() {
+    try {
+        const fromDb = await window.JamSyncStorage?.listPlaylists?.();
+        if (fromDb?.length) {
+            namedPlaylistsCache = fromDb;
+            try { localStorage.setItem(SAVED_PLAYLISTS_KEY, JSON.stringify(fromDb)); } catch { /* ignore */ }
+            renderSavedPlaylists();
+            // Warm first tracks of each playlist for direct play.
+            fromDb.slice(0, 6).forEach((pl) => cacheTracksForPlayback((pl.tracks || []).slice(0, 4)));
+            return;
+        }
+    } catch { /* fall through */ }
+    const local = loadNamedPlaylists();
+    if (local.length) {
+        persistNamedPlaylists(local);
+        local.slice(0, 6).forEach((pl) => cacheTracksForPlayback((pl.tracks || []).slice(0, 4)));
+    }
+    renderSavedPlaylists();
+}
+
+async function playNamedPlaylist(playlist, { enqueueOnly = false } = {}) {
+    let tracks = (playlist.tracks || []).map(normalizeSong).filter((t) => t?.id);
+    if (!tracks.length) {
+        showToast('This playlist is empty');
+        return;
+    }
+    // Merge any cached stream URLs so HTML5 tracks start immediately.
+    tracks = await Promise.all(tracks.map(async (song) => {
+        if (!isStreamTrack(song)) return song;
+        try {
+            const cached = await window.JamSyncStorage?.getStreamUrl?.(song.id);
+            if (cached) {
+                song.audio_url = cached;
+                streamUrlCache.set(song.id, { url: cached, expires: Date.now() + 6 * 60 * 60 * 1000 });
+            }
+        } catch { /* ignore */ }
+        return song;
+    }));
+    if (!enqueueOnly) {
+        currentPlaylist = [];
+        currentSongIndex = -1;
+    }
+    const added = addSongsToPlaylist(tracks);
+    if (!enqueueOnly && currentPlaylist[0]) {
+        isRotationMode = false;
+        playSong(currentPlaylist[0]);
+    }
+    showToast(added
+        ? (enqueueOnly ? `Added ${added} tracks` : `Playing ${playlist.name}`)
+        : 'Tracks already in the queue');
+    preloadPlaylistBackground({ preferNext: true, force: true });
+    cacheTracksForPlayback(tracks.slice(0, 8));
+}
+
+function renderSavedPlaylists() {
+    const panel = document.getElementById('saved-playlists-panel');
+    const listEl = document.getElementById('saved-playlists-list');
+    if (!panel || !listEl) return;
+    const playlists = loadNamedPlaylists();
+    panel.hidden = playlists.length === 0;
+    listEl.replaceChildren();
+    for (const pl of playlists) {
+        const row = document.createElement('li');
+        row.className = 'saved-playlist-row';
+        const meta = document.createElement('button');
+        meta.type = 'button';
+        meta.className = 'saved-playlist-meta track-hit';
+        meta.innerHTML = '<strong></strong><small></small>';
+        meta.querySelector('strong').textContent = pl.name;
+        meta.querySelector('small').textContent = `${(pl.tracks || []).length} tracks · ${pl.source || 'manual'}`;
+        meta.addEventListener('click', () => { playNamedPlaylist(pl); });
+        const actions = document.createElement('div');
+        actions.className = 'saved-playlist-actions';
+        actions.append(
+            trackAction('fa-plus', 'Add ' + pl.name + ' to queue', () => { playNamedPlaylist(pl, { enqueueOnly: true }); }),
+            trackAction('fa-times', 'Delete ' + pl.name, () => {
+                deleteNamedPlaylist(pl.id);
+                renderSavedPlaylists();
+                showToast('Playlist removed');
+            }),
+        );
+        row.append(meta, actions);
+        listEl.append(row);
+    }
+}
+
+async function importPlaylistsFromText(text) {
+    const status = document.getElementById('playlist-import-status');
+    const submit = document.getElementById('playlist-import-submit');
+    if (status) {
+        status.hidden = false;
+        status.textContent = 'Fetching playlists…';
+    }
+    if (submit) submit.disabled = true;
+    try {
+        const payload = await fetchJson('/music/playlists/import', {
+            method: 'POST',
+            body: { text },
+            retries: 0,
+            timeoutMs: 28000,
+        });
+        let saved = 0;
+        let tracks = 0;
+        for (const item of payload.playlists || []) {
+            if (!item?.results?.length) continue;
+            const songs = item.results.map(normalizeSong);
+            saveNamedPlaylist(item.title || 'Imported playlist', songs, {
+                source: item.source || 'youtube',
+                externalId: item.id,
+            });
+            saved += 1;
+            tracks += songs.length;
+            songs.slice(0, 3).forEach((song, i) => setTimeout(() => warmStream(song), i * 60));
+        }
+        renderSavedPlaylists();
+        const failed = (payload.playlists || []).filter((p) => p.error || !p.count).length;
+        if (status) {
+            status.textContent = saved
+                ? `Saved ${saved} playlist${saved === 1 ? '' : 's'} · ${tracks} tracks${failed ? ` · ${failed} failed` : ''}`
+                : 'No tracks found in those links';
+        }
+        if (saved) showToast(`Imported ${saved} playlist${saved === 1 ? '' : 's'}`);
+        else showToast('Could not import those playlists');
+        return saved;
+    } finally {
+        if (submit) submit.disabled = false;
+    }
+}
+
 function removeSongFromPlaylist(songId) {
     const idx = currentPlaylist.findIndex(s => s.id === songId);
     if (idx === -1) return;
@@ -2440,10 +2672,24 @@ async function performUnifiedSearch() {
         let results = [];
         if (importing) {
             const payload = await fetchJson('/music/playlist?link=' + encodeURIComponent(query), {
-                retries: 0,
-                timeoutMs: 10000,
+                retries: 1,
+                timeoutMs: 18000,
             });
             results = (payload.results || []).map((item) => normalizeSong(item));
+            if (results.length && payload.title) {
+                const saveBtn = document.createElement('button');
+                saveBtn.type = 'button';
+                saveBtn.className = 'action-btn btn-secondary';
+                saveBtn.textContent = 'Save as “' + String(payload.title).slice(0, 28) + '”';
+                saveBtn.addEventListener('click', () => {
+                    saveNamedPlaylist(payload.title, results, { source: payload.source || 'youtube', externalId: payload.id });
+                    showToast('Playlist saved');
+                    renderSavedPlaylists();
+                });
+                // Appended after results container is cleared below — stash for later.
+                unifiedSearchResults.dataset.pendingSaveTitle = payload.title || '';
+                unifiedSearchResults._pendingSave = { title: payload.title, results, source: payload.source, id: payload.id };
+            }
         } else if (vid) {
             results = [normalizeSong(await getLinkedTrack(vid))];
         } else {
@@ -2467,17 +2713,38 @@ async function performUnifiedSearch() {
             return;
         }
         if (importing && results.length) {
+            const actions = document.createElement('div');
+            actions.className = 'playlist-tools';
             const addAll = document.createElement('button');
             addAll.type = 'button';
             addAll.className = 'action-btn btn-primary';
-            addAll.textContent = 'Add playlist to queue';
+            addAll.textContent = `Add ${results.length} to queue`;
             addAll.addEventListener('click', () => {
                 const added = addSongsToPlaylist(results);
                 if (added) showToast(jamId ? `Added ${added} tracks to the jam playlist` : `Added ${added} tracks to the queue.`);
                 else showToast(jamId ? 'These tracks are already in the jam playlist.' : 'These tracks are already in the queue.');
-                switchTab('home');
+                switchTab('playlist');
             });
-            unifiedSearchResults.append(addAll);
+            actions.append(addAll);
+            const pending = unifiedSearchResults._pendingSave;
+            if (pending?.results?.length) {
+                const saveBtn = document.createElement('button');
+                saveBtn.type = 'button';
+                saveBtn.className = 'action-btn btn-secondary';
+                saveBtn.textContent = 'Save playlist';
+                saveBtn.addEventListener('click', () => {
+                    saveNamedPlaylist(pending.title || 'Imported playlist', pending.results, {
+                        source: pending.source || 'youtube',
+                        externalId: pending.id,
+                    });
+                    showToast('Playlist saved');
+                    renderSavedPlaylists();
+                    switchTab('playlist');
+                });
+                actions.append(saveBtn);
+            }
+            unifiedSearchResults.append(actions);
+            unifiedSearchResults._pendingSave = null;
         }
         for (const item of results) {
             const song = normalizeSong(item);
@@ -2579,6 +2846,62 @@ document.getElementById('jam-add-tracks')?.addEventListener('click', () => {
     openUnifiedSearchModal();
     showToast(jamId ? 'Add songs — they sync to the shared jam playlist' : 'Search and add songs to your queue');
 });
+const playlistCreateDialog = document.getElementById('playlist-create-dialog');
+const playlistImportDialog = document.getElementById('playlist-import-dialog');
+document.getElementById('create-playlist-btn')?.addEventListener('click', () => {
+    const input = document.getElementById('playlist-name-input');
+    if (input) input.value = '';
+    playlistCreateDialog?.showModal();
+    input?.focus();
+});
+document.getElementById('close-playlist-create')?.addEventListener('click', () => playlistCreateDialog?.close());
+document.getElementById('playlist-create-form')?.addEventListener('submit', (e) => {
+    e.preventDefault();
+    const name = document.getElementById('playlist-name-input')?.value?.trim();
+    if (!name) return;
+    saveNamedPlaylist(name, [], { source: 'manual' });
+    renderSavedPlaylists();
+    playlistCreateDialog?.close();
+    showToast('Playlist created — add songs from Search');
+});
+document.getElementById('import-playlists-btn')?.addEventListener('click', () => {
+    const area = document.getElementById('playlist-import-text');
+    const status = document.getElementById('playlist-import-status');
+    if (area) area.value = '';
+    if (status) { status.hidden = true; status.textContent = ''; }
+    playlistImportDialog?.showModal();
+    area?.focus();
+});
+document.getElementById('close-playlist-import')?.addEventListener('click', () => playlistImportDialog?.close());
+document.getElementById('playlist-import-form')?.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const text = document.getElementById('playlist-import-text')?.value?.trim();
+    if (!text) return;
+    try {
+        const saved = await importPlaylistsFromText(text);
+        if (saved) {
+            setTimeout(() => playlistImportDialog?.close(), 600);
+            switchTab('playlist');
+        }
+    } catch (err) {
+        const status = document.getElementById('playlist-import-status');
+        if (status) {
+            status.hidden = false;
+            status.textContent = err.message || 'Import failed';
+        }
+        showToast(err.message || 'Import failed');
+    }
+});
+document.getElementById('save-queue-playlist-btn')?.addEventListener('click', () => {
+    if (!currentPlaylist.length) {
+        showToast('Queue is empty');
+        return;
+    }
+    const name = `Queue ${new Date().toLocaleDateString()}`;
+    saveNamedPlaylist(name, currentPlaylist, { source: 'manual' });
+    renderSavedPlaylists();
+    showToast('Queue saved as playlist');
+});
 jamJoinCode?.addEventListener('click', async () => {
     const code = (jamCodeInput?.value || '').trim().toUpperCase();
     if (code.length < 4) return showToast('Enter a room code');
@@ -2645,6 +2968,7 @@ async function refreshStorageInfo() {
         el.textContent = [
             `Artwork cache ${fmt(summary.artworkBytes)} / ${fmt(summary.artMax)}`,
             `Metadata ${fmt(summary.metadataBytes)} / ${fmt(summary.metaMax)}`,
+            summary.playlistBytes != null ? `Playlists ${fmt(summary.playlistBytes)} / ${fmt(summary.playlistMax)}` : null,
             summary.usage != null ? `Browser use ${fmt(summary.usage)}` : null,
             summary.quota != null ? `Quota ${fmt(summary.quota)}` : null,
             `Mode ${connectionMode()}`,
@@ -2705,15 +3029,17 @@ document.getElementById('clear-cache-btn')?.addEventListener('click', async () =
             const keys = await caches.keys();
             await Promise.all(keys.map(k => caches.delete(k)));
         }
-        if (window.JamSyncStorage?.clearAll) await window.JamSyncStorage.clearAll();
-        // Keep small preferences; clear trending/search caches only
+        if (window.JamSyncStorage?.clearAll) await window.JamSyncStorage.clearAll({ keepPlaylists: true });
+        streamUrlCache.clear();
+        streamWarmProbes.clear();
+        // Keep saved playlists + prefs; clear trending/search caches only
         try {
             for (const key of Object.keys(localStorage)) {
                 if (key.startsWith('jamsync_trending') || key === 'jamsync-recent-searches') localStorage.removeItem(key);
             }
         } catch {}
         await refreshStorageInfo();
-        showToast('App and artwork caches cleared');
+        showToast('Stream/artwork caches cleared — playlists kept');
     } catch {
         showToast('Could not clear cache');
     }
@@ -2846,6 +3172,7 @@ repeatMode = ['off', 'all', 'one'].includes(loadPreference('jamsync-repeat'))
     : 'off';
 syncTransportUi();
 wireModeChipsOnce();
+hydratePlaylistsFromCache();
 const params = new URLSearchParams(window.location.search);
 const jamParam = params.get('jam');
 inviteToken = params.get('t');

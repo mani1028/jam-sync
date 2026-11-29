@@ -17,7 +17,7 @@ checks = [
     ("system font stack", "system-ui" in css),
     ("low data class support", "low-data" in css and "applyDataModeUi" in js),
     ("media session", "mediaSession" in js),
-    ("storage cache module", "JamSyncStorage" in storage and "evictLru" in storage),
+    ("storage cache module", "JamSyncStorage" in storage and "evictLru" in storage and "putPlaylist" in storage),
     ("honest youtube label", "YouTube best-effort" in js),
 ]
 

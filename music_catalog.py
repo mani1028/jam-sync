@@ -361,7 +361,10 @@ def discover(region="te", limit=12):
 
 
 def parse_playlist_link(link):
-    parsed = urlsplit(link)
+    text = (link or "").strip()
+    if re.fullmatch(r"[A-Za-z0-9_-]{10,100}", text) and text.startswith(("PL", "OL", "LL", "UU", "RD", "SD", "FL")):
+        return "youtube", text
+    parsed = urlsplit(text)
     if parsed.scheme not in {"http", "https"} or parsed.username or parsed.password:
         raise ValueError("Paste a playlist link from Audius, Jamendo, or YouTube.")
     host = parsed.hostname
@@ -380,6 +383,32 @@ def parse_playlist_link(link):
             return "youtube", playlist_id
         raise ValueError("Paste a YouTube link that includes a playlist.")
     raise ValueError("Playlist links are supported from Audius, Jamendo, and YouTube.")
+
+
+def extract_playlist_links(text, limit=8):
+    """Pull up to `limit` playlist URLs/IDs from multi-line paste."""
+    raw = (text or "").replace(",", "\n").replace(";", "\n")
+    found = []
+    seen = set()
+    for line in raw.splitlines():
+        candidate = line.strip()
+        if not candidate:
+            continue
+        # Prefer explicit URLs inside noisy pasted text.
+        url_match = re.search(r"https?://[^\s<>\"']+", candidate)
+        token = url_match.group(0) if url_match else candidate
+        try:
+            source, identifier = parse_playlist_link(token)
+        except ValueError:
+            continue
+        key = f"{source}:{identifier}"
+        if key in seen:
+            continue
+        seen.add(key)
+        found.append({"source": source, "identifier": identifier, "link": token})
+        if len(found) >= limit:
+            break
+    return found
 
 
 def import_playlist(source, identifier):
