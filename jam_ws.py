@@ -435,7 +435,15 @@ async def handle_playback_command(room: Room, ws: WebSocket, participant: Partic
         return
 
     if typ == "song_ended":
-        nxt = room.next_track_from_queue()
+        queue_version_before = room.playback.queue_version
+        nxt = room.consume_finished_track()
+        if room.playback.queue_version != queue_version_before:
+            await broadcast(room, {
+                "type": "queue_update",
+                "queue": room.queue,
+                "queue_version": room.playback.queue_version,
+                "actor": participant.name,
+            })
         if nxt:
             await broadcast(room, {
                 "type": "prepare",

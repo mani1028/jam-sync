@@ -244,6 +244,20 @@ class Room:
             delay = SCHEDULE_BASE_MS + SCHEDULE_RTT_MULT * p95 + SCHEDULE_JITTER_MULT * jitter
         return wall_ms() + max(SCHEDULE_MIN_MS, min(SCHEDULE_MAX_MS, delay))
 
+    def consume_finished_track(self) -> Optional[dict]:
+        """Drop the finished track when repeat is off; return the next track to play."""
+        current = self.playback.track or {}
+        current_id = current.get("id")
+        if self.repeat == "one" and current:
+            return current
+        if self.repeat == "off" and current_id:
+            before = len(self.queue)
+            self.queue = [track for track in self.queue if track.get("id") != current_id]
+            if len(self.queue) != before:
+                self.playback.queue_version += 1
+            return self.queue[0] if self.queue else None
+        return self.next_track_from_queue()
+
     def next_track_from_queue(self) -> Optional[dict]:
         if not self.queue:
             return None

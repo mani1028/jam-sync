@@ -21,6 +21,9 @@ checks = [
     ("honest youtube label", "YouTube best-effort" in js),
     ("prefer free streams in jam", "preferFreeStreamIfAvailable" in js),
     ("progressive search", "Checking free streams" in js or "search-progress" in js),
+    ("desktop side player", "has-side-player" in css and "syncSidePlayerLayout" in js),
+    ("consume finished tracks", "consumeFinishedPlaylistTrack" in js),
+    ("start jam from playlist", "startJamWithPlaylist" in js),
 ]
 
 html_extra = (ROOT / "web" / "index.html").read_text(encoding="utf-8")

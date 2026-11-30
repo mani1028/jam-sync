@@ -11,13 +11,13 @@
     <link rel="dns-prefetch" href="https://creatornode.audius.co">
     <link rel="dns-prefetch" href="https://archive.org">
     <link rel="preconnect" href="https://api.audius.co" crossorigin>
-    <link rel="stylesheet" href="/assets/player.css?v=4.4.3">
-    <script defer src="/assets/sync.js?v=4.4.3"></script>
-    <script defer src="/assets/storage_cache.js?v=4.4.3"></script>
-    <script defer src="/assets/player.js?v=4.4.3"></script>
-    <script defer src="/assets/playlists_api.js?v=4.4.3"></script>
-    <script defer src="/assets/gestures.js?v=4.4.3"></script>
-    <script defer src="/assets/library.js?v=4.4.3"></script>
+    <link rel="stylesheet" href="/assets/player.css?v=4.4.6">
+    <script defer src="/assets/sync.js?v=4.4.6"></script>
+    <script defer src="/assets/storage_cache.js?v=4.4.6"></script>
+    <script defer src="/assets/player.js?v=4.4.6"></script>
+    <script defer src="/assets/playlists_api.js?v=4.4.6"></script>
+    <script defer src="/assets/gestures.js?v=4.4.6"></script>
+    <script defer src="/assets/library.js?v=4.4.6"></script>
 </head>
 <body>
     <div class="app-shell" data-view="home">
@@ -203,16 +203,17 @@
                 </div>
 
                 <div class="playlist-tools">
-                    <button type="button" id="create-playlist-btn" class="action-btn btn-secondary">New playlist</button>
-                    <button type="button" id="import-playlists-btn" class="action-btn btn-primary">Import YouTube</button>
+                    <button type="button" id="create-playlist-btn" class="action-btn btn-primary">New playlist</button>
+                    <button type="button" id="import-playlists-btn" class="action-btn btn-secondary">Import YouTube</button>
                     <button type="button" id="save-queue-playlist-btn" class="text-btn">Save queue</button>
                     <button type="button" id="export-playlists-btn" class="text-btn">Export</button>
                     <button type="button" id="import-playlists-json-btn" class="text-btn">Import JSON</button>
                     <input type="file" id="import-playlists-json-input" accept="application/json,.json" hidden>
                 </div>
+                <p class="muted playlist-hint">Playlists stay in this device’s cache so you can play or start a jam offline-fast.</p>
 
                 <div id="saved-playlists-panel" class="saved-playlists" hidden>
-                    <div class="section-heading"><h2>Playlists</h2></div>
+                    <div class="section-heading"><h2>Your playlists</h2></div>
                     <ul id="saved-playlists-list" class="queue-list"></ul>
                 </div>
 
@@ -302,9 +303,14 @@
                 </div>
             </div>
             <div class="bar-tools">
-                <button type="button" class="ctrl-btn bar-queue" id="bar-queue-btn" aria-label="Queue"><i class="fa-list"></i></button>
-                <span id="queue-count-badge" class="queue-count-badge">0</span>
-                <div class="volume-controls"><i class="fa-volume-down"></i><input type="range" id="volume-bar" aria-label="Volume" value="100" min="0" max="100"></div>
+                <button type="button" class="ctrl-btn bar-queue" id="bar-queue-btn" aria-label="Queue">
+                    <i class="fa-list"></i>
+                    <span id="queue-count-badge" class="queue-count-badge" aria-hidden="true">0</span>
+                </button>
+                <div class="volume-controls">
+                    <i class="fa-volume-down" aria-hidden="true"></i>
+                    <input type="range" id="volume-bar" aria-label="Volume" value="100" min="0" max="100" step="1">
+                </div>
             </div>
         </footer>
 
@@ -345,7 +351,12 @@
         <form id="playlist-create-form" class="jam-name-form">
             <label for="playlist-name-input">Name</label>
             <input type="text" id="playlist-name-input" maxlength="60" required placeholder="Telugu hits" autocomplete="off">
-            <button class="action-btn btn-primary" type="submit">Create</button>
+            <label class="field-inline" id="playlist-include-queue-wrap">
+                <input type="checkbox" id="playlist-include-queue" checked>
+                Include current queue tracks
+            </label>
+            <p class="muted">Saved on this device (IndexedDB cache). Use Start jam on the playlist to open a room with it.</p>
+            <button class="action-btn btn-primary" type="submit">Create &amp; save</button>
         </form>
     </dialog>
 

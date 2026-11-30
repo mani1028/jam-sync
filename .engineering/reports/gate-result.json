@@ -2,10 +2,10 @@
   "schema_version": 1,
   "stage": "change",
   "outcome": "CONFIGURED_CHECKS_PASSED",
-  "timestamp": "2026-11-30T09:17:10.635867+00:00",
+  "timestamp": "2026-11-30T09:31:55.971939+00:00",
   "source": {
-    "sha256": "45bced220c6303aab76d98ef66e91c1c115ae1bc352d7d3b5fcc4ee0f4c16574",
-    "commit": "18f9bbabb0dc44b32a17c4dc0d695806e50db03f",
+    "sha256": "cd21636436a446c0fc88556ad621d3fbf882144241734285f55bde39092f91d2",
+    "commit": "e2bfd2ce8e04240487420c11ea66db29fca3cc85",
     "scope": "git tracked and non-ignored untracked files; ignored runtime inputs are outside scope"
   },
   "manifest_sha256": "087ba802be4023d4168b375d4e721f5ebd84f321b92a598ab0ad3aaff16f2e0a",
@@ -15,56 +15,56 @@
       "category": "lint",
       "status": "PASS",
       "exit_code": 0,
-      "duration_seconds": 0.114
+      "duration_seconds": 0.074
     },
     {
       "id": "static_analysis",
       "category": "static_analysis",
       "status": "PASS",
       "exit_code": 0,
-      "duration_seconds": 0.078
+      "duration_seconds": 0.051
     },
     {
       "id": "tests",
       "category": "tests",
       "status": "PASS",
       "exit_code": 0,
-      "duration_seconds": 0.967
+      "duration_seconds": 0.502
     },
     {
       "id": "secret_scan",
       "category": "secret_scan",
       "status": "PASS",
       "exit_code": 0,
-      "duration_seconds": 0.252
+      "duration_seconds": 0.134
     },
     {
       "id": "dependency_scan",
       "category": "dependency_scan",
       "status": "PASS",
       "exit_code": 0,
-      "duration_seconds": 0.434
+      "duration_seconds": 0.284
     },
     {
       "id": "security_scan",
       "category": "security_scan",
       "status": "PASS",
       "exit_code": 0,
-      "duration_seconds": 0.618
+      "duration_seconds": 0.446
     },
     {
       "id": "build",
       "category": "build",
       "status": "PASS",
       "exit_code": 0,
-      "duration_seconds": 0.477
+      "duration_seconds": 0.343
     },
     {
       "id": "authorization",
       "category": "authorization",
       "status": "PASS",
       "exit_code": 0,
-      "duration_seconds": 0.108
+      "duration_seconds": 0.087
     },
     {
       "id": "database",
@@ -77,14 +77,14 @@
       "category": "workflow",
       "status": "PASS",
       "exit_code": 0,
-      "duration_seconds": 0.106
+      "duration_seconds": 0.089
     },
     {
       "id": "accessibility",
       "category": "accessibility",
       "status": "PASS",
       "exit_code": 0,
-      "duration_seconds": 0.039
+      "duration_seconds": 0.033
     }
   ],
   "review": {

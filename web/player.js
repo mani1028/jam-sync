@@ -998,8 +998,39 @@ function preloadPlaylistBackground(options = {}) {
     });
 }
 
+function isDesktopSidePlayer() {
+    return window.matchMedia('(min-width: 1100px)').matches;
+}
+
+function syncSidePlayerLayout() {
+    const player = document.getElementById('tab-player');
+    const desktop = isDesktopSidePlayer();
+    shell.classList.toggle('has-side-player', desktop);
+    if (!player) return;
+    if (desktop) {
+        player.hidden = false;
+        player.removeAttribute('hidden');
+        if (shell.dataset.view === 'player') {
+            const restore = previousView && previousView !== 'player' ? previousView : 'home';
+            switchTab(restore);
+            return;
+        }
+        const main = document.querySelector('.app-main');
+        if (main) main.hidden = false;
+        if (chatSection && jamId) chatSection.open = true;
+    } else if (shell.dataset.view !== 'player') {
+        player.hidden = true;
+    }
+}
+
 function switchTab(tabName) {
     if (!tabName) return;
+    const desktop = isDesktopSidePlayer();
+    // On desktop the side player is always visible — keep browsing the content tabs.
+    if (desktop && tabName === 'player') {
+        document.getElementById('tab-player')?.scrollIntoView({ block: 'nearest' });
+        return;
+    }
     // Expose for gestures.js / future modules.
     if (activeView === tabName && tabName !== 'player') return;
     if (tabName === 'player' && activeView !== 'player') previousView = activeView;
@@ -1008,8 +1039,15 @@ function switchTab(tabName) {
     shell.dataset.view = tabName;
     const main = document.querySelector('.app-main');
     const player = document.getElementById('tab-player');
-    if (main) main.hidden = tabName === 'player';
-    if (player) player.hidden = tabName !== 'player';
+    if (main) main.hidden = tabName === 'player' && !desktop;
+    if (player) {
+        if (desktop) {
+            player.hidden = false;
+            player.removeAttribute('hidden');
+        } else {
+            player.hidden = tabName !== 'player';
+        }
+    }
     document.querySelectorAll('.tab-panel').forEach(panel => {
         if (panel.id === 'tab-player') return;
         const on = panel.id === 'tab-' + tabName;
@@ -1025,10 +1063,12 @@ function switchTab(tabName) {
         if (navActive) button.setAttribute('aria-current', 'page');
         else button.removeAttribute('aria-current');
     });
+    if (desktop && tabName === 'jam' && chatSection && jamId) chatSection.open = true;
     window.scrollTo(0, 0);
 }
 
 function closePlayerView() {
+    if (isDesktopSidePlayer()) return;
     switchTab(previousView || 'home');
 }
 
@@ -1683,6 +1723,7 @@ function setJamRoomVisible(inRoom) {
     participantsContainer?.classList.add('hidden');
     if (participantsContainer) participantsContainer.hidden = true;
     chatSection?.classList.toggle('hidden', !inRoom);
+    if (inRoom && chatSection && isDesktopSidePlayer()) chatSection.open = true;
     updateHomeJamBanner(inRoom);
 }
 
@@ -1890,7 +1931,6 @@ function connectWebSocket() {
 
             case 'playlist_update':
             case 'queue_update':
-                if (data.actor && data.actor === username) break;
                 currentPlaylist = (data.playlist || data.queue || []).map(normalizeSong);
                 renderPlaylist();
                 preloadPlaylistBackground({ preferNext: true });
@@ -2372,6 +2412,25 @@ async function playNamedPlaylist(playlist, { enqueueOnly = false } = {}) {
     cacheTracksForPlayback(tracks.slice(0, 8));
 }
 
+async function startJamWithPlaylist(playlist) {
+    const tracks = (playlist?.tracks || []).map(normalizeSong).filter((t) => t?.id);
+    if (!tracks.length) {
+        showToast('Add songs to this playlist first');
+        switchTab('search');
+        return;
+    }
+    if (jamId) {
+        await playNamedPlaylist(playlist);
+        showToast('Loaded playlist into this jam');
+        switchTab('jam');
+        return;
+    }
+    // Load into local queue/cache first so room_init shares it with guests.
+    await playNamedPlaylist(playlist);
+    openJamSetup(null);
+    showToast('Starting jam with “' + (playlist.name || 'playlist') + '”');
+}
+
 function renderSavedPlaylists() {
     const panel = document.getElementById('saved-playlists-panel');
     const listEl = document.getElementById('saved-playlists-list');
@@ -2387,16 +2446,39 @@ function renderSavedPlaylists() {
         meta.className = 'saved-playlist-meta track-hit';
         meta.innerHTML = '<strong></strong><small></small>';
         meta.querySelector('strong').textContent = pl.name;
+        const trackCount = (pl.tracks || []).length;
         const streamCount = (pl.tracks || []).filter((t) => isStreamTrack(t)).length;
         const cacheNote = streamCount
-            ? ` · ${streamCount} cached streams`
-            : (pl.source === 'youtube' ? ' · YouTube' : '');
-        meta.querySelector('small').textContent = `${(pl.tracks || []).length} tracks · ${pl.source || 'manual'}${cacheNote}`;
+            ? ` · ${streamCount} ready to stream`
+            : (pl.source === 'youtube' ? ' · YouTube' : ' · saved offline');
+        meta.querySelector('small').textContent = `${trackCount} track${trackCount === 1 ? '' : 's'}${cacheNote}`;
         meta.addEventListener('click', () => { playNamedPlaylist(pl); });
         const actions = document.createElement('div');
         actions.className = 'saved-playlist-actions';
+        const jamBtn = trackAction('fa-users', 'Start jam with ' + pl.name, () => {
+            startJamWithPlaylist(pl);
+        });
+        const saveQueueBtn = trackAction('fa-plus', 'Add current queue into ' + pl.name, () => {
+            if (!currentPlaylist.length) {
+                showToast('Queue is empty');
+                return;
+            }
+            const merged = [...(pl.tracks || [])];
+            const seen = new Set(merged.map((t) => t.id));
+            for (const song of currentPlaylist) {
+                const n = normalizeSong(song);
+                if (!n?.id || seen.has(n.id)) continue;
+                seen.add(n.id);
+                merged.push(slimSong(n) || n);
+            }
+            saveNamedPlaylist(pl.name, merged, { replaceId: pl.id, id: pl.id, source: pl.source || 'manual' });
+            renderSavedPlaylists();
+            showToast('Queue saved into “' + pl.name + '”');
+        });
         actions.append(
-            trackAction('fa-plus', 'Add ' + pl.name + ' to queue', () => { playNamedPlaylist(pl, { enqueueOnly: true }); }),
+            jamBtn,
+            saveQueueBtn,
+            trackAction('fa-plus', 'Play ' + pl.name + ' in queue', () => { playNamedPlaylist(pl, { enqueueOnly: true }); }),
             trackAction('fa-times', 'Delete ' + pl.name, () => {
                 deleteNamedPlaylist(pl.id);
                 renderSavedPlaylists();
@@ -2512,6 +2594,20 @@ function playNextAndRotate() {
     playNextSkippingFailed();
 }
 
+/** Remove a finished track from the live queue (repeat off only). Returns next index to play. */
+function consumeFinishedPlaylistTrack(finishedId) {
+    if (repeatMode !== 'off' || !finishedId) return -1;
+    const idx = currentPlaylist.findIndex((song) => song.id === finishedId);
+    if (idx < 0) return -1;
+    currentPlaylist.splice(idx, 1);
+    if (currentSongIndex > idx) currentSongIndex -= 1;
+    else if (currentSongIndex === idx) {
+        currentSongIndex = currentPlaylist.length ? Math.min(idx, currentPlaylist.length - 1) : -1;
+    }
+    renderPlaylist();
+    return currentPlaylist.length ? Math.min(idx, currentPlaylist.length - 1) : -1;
+}
+
 function handleTrackEnded() {
     if (repeatMode === 'one' && audioPlayer.currentSong) {
         seekTo(0);
@@ -2529,14 +2625,42 @@ function handleTrackEnded() {
         return;
     }
 
-    // Always continue to the next queued track. Stop only when the queue is finished
-    // (unless Repeat All). Autoplay is for continuing after the queue / discover rotation.
-    const idx = currentPlaylist.findIndex((song) => song.id === audioPlayer.currentSong?.id);
+    const finished = audioPlayer.currentSong;
+    const finishedId = finished?.id;
+
+    // Jam: only the host reports end so collaborative rooms don't double-advance.
+    if (jamId && jamSocket && jamSocket.readyState === WebSocket.OPEN) {
+        if (isHost) {
+            if (repeatMode === 'off' && finishedId) consumeFinishedPlaylistTrack(finishedId);
+            sendJam({ type: 'song_ended', video_id: trackSyncId(finished) });
+        }
+        return;
+    }
+
+    // Solo: drop completed tracks so the playlist only shows what's left.
+    if (repeatMode === 'off' && finishedId) {
+        const nextIdx = consumeFinishedPlaylistTrack(finishedId);
+        if (nextIdx < 0) {
+            if (autoplayEnabled && trendingSongs.length) {
+                isRotationMode = true;
+                playRandomByLanguage();
+                return;
+            }
+            pauseSong();
+            setPlaybackStatus('Queue finished');
+            resetPlayerUI();
+            return;
+        }
+        playSong(currentPlaylist[nextIdx]);
+        return;
+    }
+
+    // Repeat all: keep tracks and wrap.
+    const idx = currentPlaylist.findIndex((song) => song.id === finishedId);
     const from = idx >= 0 ? idx : currentSongIndex;
-    const nextIdx = nextQueueIndex(from, { allowWrap: repeatMode === 'all' });
+    const nextIdx = nextQueueIndex(from, { allowWrap: true });
     if (nextIdx < 0) {
         if (autoplayEnabled && trendingSongs.length) {
-            // Keep listening: pull more from Discover into the queue.
             isRotationMode = true;
             playRandomByLanguage();
             return;
@@ -2545,12 +2669,7 @@ function handleTrackEnded() {
         setPlaybackStatus('Queue finished');
         return;
     }
-
-    if (jamId && jamSocket && jamSocket.readyState === WebSocket.OPEN) {
-        sendJam({ type: 'song_ended', video_id: trackSyncId(audioPlayer.currentSong) });
-        return;
-    }
-    playNextSong();
+    playSong(currentPlaylist[nextIdx]);
 }
 
 function clearPlaylist() {
@@ -2994,7 +3113,12 @@ const playlistCreateDialog = document.getElementById('playlist-create-dialog');
 const playlistImportDialog = document.getElementById('playlist-import-dialog');
 document.getElementById('create-playlist-btn')?.addEventListener('click', () => {
     const input = document.getElementById('playlist-name-input');
+    const include = document.getElementById('playlist-include-queue');
     if (input) input.value = '';
+    if (include) {
+        include.checked = currentPlaylist.length > 0;
+        include.disabled = currentPlaylist.length === 0;
+    }
     playlistCreateDialog?.showModal();
     input?.focus();
 });
@@ -3003,10 +3127,15 @@ document.getElementById('playlist-create-form')?.addEventListener('submit', (e) 
     e.preventDefault();
     const name = document.getElementById('playlist-name-input')?.value?.trim();
     if (!name) return;
-    saveNamedPlaylist(name, [], { source: 'manual' });
+    const includeQueue = Boolean(document.getElementById('playlist-include-queue')?.checked);
+    const tracks = includeQueue ? currentPlaylist.slice() : [];
+    const entry = saveNamedPlaylist(name, tracks, { source: 'manual' });
     renderSavedPlaylists();
     playlistCreateDialog?.close();
-    showToast('Playlist created — add songs from Search');
+    showToast(tracks.length
+        ? `Saved “${entry.name}” with ${tracks.length} tracks`
+        : `Created “${entry.name}” — add songs from Search, then use + on the playlist`);
+    switchTab('playlist');
 });
 document.getElementById('import-playlists-btn')?.addEventListener('click', () => {
     const area = document.getElementById('playlist-import-text');
@@ -3381,6 +3510,8 @@ renderRecentSearches();
 renderRecentTracks();
 setupMediaSessionHandlers();
 loadTrending();
+syncSidePlayerLayout();
+window.matchMedia('(min-width: 1100px)').addEventListener('change', syncSidePlayerLayout);
 volumeBar.value = volume;
 autoplayEnabled = loadPreference('autoplayEnabled') !== 'false';
 autoplayToggle?.removeAttribute('hidden');

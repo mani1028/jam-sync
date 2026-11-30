@@ -57,6 +57,25 @@ class SyncRoomTests(unittest.TestCase):
         room.set_track({"id": "t2"}, True, 0)
         self.assertEqual(room.next_track_from_queue()["id"], "t3")
 
+    def test_consume_finished_track_removes_when_repeat_off(self):
+        room = self.store.create("HostName")
+        room.repeat = "off"
+        room.queue = [{"id": "a"}, {"id": "b"}, {"id": "c"}]
+        room.set_track({"id": "a"}, True, 0)
+        nxt = room.consume_finished_track()
+        self.assertEqual(nxt["id"], "b")
+        self.assertEqual([t["id"] for t in room.queue], ["b", "c"])
+        self.assertGreaterEqual(room.playback.queue_version, 1)
+
+    def test_consume_finished_keeps_track_on_repeat_one(self):
+        room = self.store.create("HostName")
+        room.repeat = "one"
+        room.queue = [{"id": "a"}, {"id": "b"}]
+        room.set_track({"id": "a"}, True, 0)
+        nxt = room.consume_finished_track()
+        self.assertEqual(nxt["id"], "a")
+        self.assertEqual([t["id"] for t in room.queue], ["a", "b"])
+
     def test_clock_offset_estimation(self):
         # Server 50 ms ahead, 50 ms one-way delay each direction
         t0, t1, t2, t3 = 1000.0, 1100.0, 1100.0, 1100.0
