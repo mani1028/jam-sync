@@ -115,7 +115,7 @@ def archive_item_tracks(identifier, meta=None, files=None, limit=10):
         creator = creator[0] if creator else "Internet Archive"
     artist = creator or "Internet Archive"
     album = meta.get("title") or ident
-    tracks = []
+    candidates = []
     for item in files:
         name = str(item.get("name") or "")
         fmt = str(item.get("format") or "")
@@ -136,8 +136,17 @@ def archive_item_tracks(identifier, meta=None, files=None, limit=10):
             if title.lower().endswith(ext):
                 title = title[: -len(ext)]
                 break
+        # Prefer mobile-friendly containers (mp3/m4a) over flac/ogg when ranking.
+        if low.endswith(".mp3") or "mp3" in fmt.lower():
+            rank = 0
+        elif low.endswith(".m4a") or "mpeg-4" in fmt.lower():
+            rank = 1
+        elif low.endswith(".ogg") or "ogg" in fmt.lower():
+            rank = 2
+        else:
+            rank = 3
         audio_url = f"{ARCHIVE}/download/{ident}/{quote(name)}"
-        tracks.append({
+        candidates.append((rank, {
             "id": f"archive_{_archive_safe_id(ident)}__{_archive_safe_id(name)}",
             "source": "archive",
             "title": title or album,
@@ -145,10 +154,9 @@ def archive_item_tracks(identifier, meta=None, files=None, limit=10):
             "duration": duration,
             "thumbnail": f"{ARCHIVE}/services/img/{ident}",
             "audio_url": audio_url,
-        })
-        if len(tracks) >= limit:
-            break
-    return tracks
+        }))
+    candidates.sort(key=lambda row: row[0])
+    return [track for _, track in candidates[: max(1, min(int(limit or 10), 20))]]
 
 
 def archive_search(query, limit=10):

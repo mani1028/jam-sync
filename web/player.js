@@ -706,7 +706,8 @@ function playNextSkippingFailed() {
         currentSongIndex = idx;
         const song = currentPlaylist[idx];
         const vid = getVideoIdFromSong(song);
-        if (isStreamTrack(song) || (vid && !failedVideoIds.has(vid))) {
+        const streamOk = isStreamTrack(song) && !failedStreamIds.has(song.id);
+        if (streamOk || (vid && !failedVideoIds.has(vid))) {
             playSong(song);
             return;
         }
@@ -825,8 +826,10 @@ function trackSyncId(song) {
 
 function normalizeSong(song) {
     if (!isStreamTrack(song)) return buildYouTubeSong(song, getVideoIdFromSong(song));
-    const { id, source, title, artist, duration, thumbnail, audio_url } = song;
-    return { id, source, title, artist, duration, thumbnail, audio_url };
+    const { id, source, title, artist, duration, thumbnail, audio_url, _youtubeFallback } = song;
+    const out = { id, source, title, artist, duration, thumbnail, audio_url };
+    if (_youtubeFallback) out._youtubeFallback = _youtubeFallback;
+    return out;
 }
 
 const streamUrlCache = new Map();
@@ -1072,7 +1075,11 @@ function updateNowPlayingUI(song) {
 }
 
 function setYouTubeVisible(visible) {
-    document.getElementById('youtube-player-wrap').hidden = !visible;
+    const wrap = document.getElementById('youtube-player-wrap');
+    // Never use [hidden]/display:none} — mobile Chrome/Safari often refuse YT playback then.
+    wrap.hidden = false;
+    wrap.classList.toggle('yt-active', visible);
+    wrap.setAttribute('aria-hidden', visible ? 'false' : 'true');
     shell.classList.toggle('youtube-mode', visible);
 }
 
@@ -1165,9 +1172,50 @@ localAudio.addEventListener('playing', () => {
 localAudio.addEventListener('pause', () => { if (localSource && localAudio.paused) setPlaying(false); });
 localAudio.addEventListener('loadedmetadata', updateProgressBar);
 const streamRefreshAttempts = new Set();
+const failedStreamIds = new Set();
+let streamRecovering = false;
+
+async function recoverStreamWithYouTube(song) {
+    if (!song?.id) return false;
+    let yt = song._youtubeFallback;
+    if (!yt || !getVideoIdFromSong(yt)) {
+        const seed = String(song.title || '').split(/[-–(|_]/)[0].trim().slice(0, 60);
+        if (!seed) return false;
+        setPlaybackStatus('Stream failed — trying YouTube…');
+        try {
+            const results = await searchYouTube(seed);
+            yt = (results || []).find((row) => getVideoIdFromSong(row));
+        } catch {
+            return false;
+        }
+    }
+    const videoId = getVideoIdFromSong(yt);
+    if (!videoId) return false;
+    showToast('Switched to YouTube after stream failure');
+    // Load YouTube directly — skip preferFree so we do not bounce back to a dead stream.
+    showLoadingIndicator(true);
+    const normalized = loadYouTubeVideo(buildYouTubeSong(yt, videoId), 0, true);
+    const playlistIndex = currentPlaylist.findIndex((s) => s.id === song.id || s.id === normalized.id);
+    if (playlistIndex !== -1) {
+        currentPlaylist[playlistIndex] = normalized;
+        currentSongIndex = playlistIndex;
+    }
+    if (jamId && jamSocket && jamSocket.readyState === WebSocket.OPEN) {
+        sendJam({
+            type: 'song_change',
+            song: slimSong(normalized),
+            is_playing: true,
+            position: 0,
+            schedule: true,
+        });
+    }
+    showLoadingIndicator(false);
+    return true;
+}
+
 localAudio.addEventListener('error', async () => {
     const song = audioPlayer.currentSong;
-    if (!localSource || !isStreamTrack(song)) return;
+    if (!localSource || !isStreamTrack(song) || streamRecovering) return;
     const pos = localAudio.currentTime || 0;
     if (!streamRefreshAttempts.has(song.id)) {
         streamRefreshAttempts.add(song.id);
@@ -1182,9 +1230,21 @@ localAudio.addEventListener('error', async () => {
             }
         } catch { /* fall through */ }
     }
+    failedStreamIds.add(song.id);
     setPlaying(false);
     showLoadingIndicator(false);
+    streamRecovering = true;
+    try {
+        if (await recoverStreamWithYouTube(song)) return;
+    } catch (err) {
+        console.warn('YouTube recovery failed', err);
+    } finally {
+        streamRecovering = false;
+    }
     setPlaybackStatus('This stream is unavailable. Choose another track.');
+    if (autoplayEnabled || isRotationMode) {
+        setTimeout(() => (isRotationMode ? playNextAndRotate() : playNextSkippingFailed()), 700);
+    }
 });
 localAudio.addEventListener('ended', () => {
     if (!localSource) return;
@@ -1235,30 +1295,29 @@ function titleKey(title) {
     return String(title || '').toLowerCase().replace(/[^a-z0-9\u0c00-\u0c7f]+/gi, ' ').trim();
 }
 
-/** In a jam, prefer Audius/Jamendo/Archive over YouTube when a close match exists. */
+/** In a jam, prefer reliable HTML5 (Audius/Jamendo) over YouTube on an exact title match. */
 async function preferFreeStreamIfAvailable(song) {
     const normalized = normalizeSong(song);
     if (!jamId || isStreamTrack(normalized)) return normalized;
     const key = titleKey(normalized.title);
     if (!key || key.length < 4) return normalized;
-    const queued = currentPlaylist.find((s) => isStreamTrack(s) && titleKey(s.title) === key);
-    if (queued) return normalizeSong(queued);
+    const usable = (s) => isStreamTrack(s)
+        && s.source !== 'archive'
+        && !failedStreamIds.has(s.id)
+        && titleKey(s.title) === key;
+    const queued = currentPlaylist.find(usable);
+    if (queued) return { ...normalizeSong(queued), _youtubeFallback: normalized };
     try {
-        const seed = String(normalized.title || '').split(/[-–(|]/)[0].trim().slice(0, 80);
+        const seed = String(normalized.title || '').split(/[-–(|_]/)[0].trim().slice(0, 80);
         if (!seed) return normalized;
         const free = await Promise.race([
             searchFreeCatalog(seed),
             new Promise((resolve) => setTimeout(() => resolve([]), 900)),
         ]);
-        const match = (free || []).find((item) => {
-            const candidate = normalizeSong(item);
-            return isStreamTrack(candidate) && (
-                titleKey(candidate.title) === key || titleMatchesQuery(candidate, normalized.title)
-            );
-        });
+        const match = (free || []).find((item) => usable(normalizeSong(item)));
         if (match) {
             showToast('Using free stream for tighter jam sync');
-            return normalizeSong(match);
+            return { ...normalizeSong(match), _youtubeFallback: normalized };
         }
     } catch { /* keep YouTube */ }
     return normalized;
@@ -1272,6 +1331,14 @@ async function playSong(song, seekTime = 0) {
         autoplayBlocked = false;
         showLoadingIndicator(true);
         song = await preferFreeStreamIfAvailable(song);
+        // Skip known-dead streams; recover via YouTube instead of another error banner.
+        if (isStreamTrack(song) && failedStreamIds.has(song.id)) {
+            const recovered = await recoverStreamWithYouTube(song);
+            if (recovered) return;
+            showLoadingIndicator(false);
+            setPlaybackStatus('This stream is unavailable. Choose another track.');
+            return;
+        }
         // Prefer a resolved CDN URL if background preload already fetched it.
         if (isStreamTrack(song)) {
             try { await Promise.race([resolveStreamUrl(song), new Promise((r) => setTimeout(r, 180))]); } catch { /* play anyway */ }
@@ -1318,7 +1385,8 @@ function pickSongFromPlaylist() {
     for (let tried = 0; tried < currentPlaylist.length; tried++) {
         const song = currentPlaylist[(idx + tried) % currentPlaylist.length];
         const vid = getVideoIdFromSong(song);
-        if (isStreamTrack(song) || (vid && !failedVideoIds.has(vid))) {
+        const streamOk = isStreamTrack(song) && !failedStreamIds.has(song.id);
+        if (streamOk || (vid && !failedVideoIds.has(vid))) {
             currentSongIndex = (idx + tried) % currentPlaylist.length;
             playSong(song);
             return true;
@@ -1688,7 +1756,12 @@ function updateRoomRole() {
     const inRoom = Boolean(jamId);
     setJamRoomVisible(inRoom);
     jamHostControls?.classList.toggle('hidden', !isHost);
-    jamGuestInfo?.classList.toggle('hidden', isHost);
+    jamGuestInfo?.classList.toggle('hidden', isHost || !inRoom);
+    if (jamGuestInfo && inRoom && !isHost) {
+        jamGuestInfo.textContent = controlModeSelect?.value === 'host_only'
+            ? 'Only the host can change tracks. Tap the room code to copy the invite.'
+            : 'Tap the room code to copy the invite link.';
+    }
     const roleBadge = document.getElementById('jam-role-badge');
     if (roleBadge) roleBadge.textContent = isHost ? 'Host' : 'Listener';
     if (inRoom) {
@@ -3276,6 +3349,30 @@ function renderRecentTracks() {
 if ('serviceWorker' in navigator) {
     navigator.serviceWorker.register('/sw.js').catch(() => {});
 }
+
+/** Unlock HTML5 audio on the first user gesture (required on many mobile browsers). */
+function unlockMediaPlayback() {
+    try {
+        const wasMuted = localAudio.muted;
+        localAudio.muted = true;
+        const attempt = localAudio.play();
+        if (attempt && typeof attempt.then === 'function') {
+            attempt.then(() => {
+                localAudio.pause();
+                localAudio.muted = wasMuted;
+            }).catch(() => {
+                localAudio.muted = wasMuted;
+            });
+        } else {
+            localAudio.muted = wasMuted;
+        }
+    } catch {
+        /* ignore */
+    }
+    try { bootYouTubePlayer(); } catch { /* YouTube API may still be loading */ }
+}
+document.addEventListener('pointerdown', unlockMediaPlayback, { once: true, capture: true });
+document.addEventListener('touchstart', unlockMediaPlayback, { once: true, capture: true, passive: true });
 
 resetPlayerUI();
 applyTheme();

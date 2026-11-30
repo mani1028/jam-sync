@@ -11,13 +11,13 @@
     <link rel="dns-prefetch" href="https://creatornode.audius.co">
     <link rel="dns-prefetch" href="https://archive.org">
     <link rel="preconnect" href="https://api.audius.co" crossorigin>
-    <link rel="stylesheet" href="/assets/player.css?v=4.4.1">
-    <script defer src="/assets/sync.js?v=4.4.1"></script>
-    <script defer src="/assets/storage_cache.js?v=4.4.1"></script>
-    <script defer src="/assets/player.js?v=4.4.1"></script>
-    <script defer src="/assets/playlists_api.js?v=4.4.1"></script>
-    <script defer src="/assets/gestures.js?v=4.4.1"></script>
-    <script defer src="/assets/library.js?v=4.4.1"></script>
+    <link rel="stylesheet" href="/assets/player.css?v=4.4.3">
+    <script defer src="/assets/sync.js?v=4.4.3"></script>
+    <script defer src="/assets/storage_cache.js?v=4.4.3"></script>
+    <script defer src="/assets/player.js?v=4.4.3"></script>
+    <script defer src="/assets/playlists_api.js?v=4.4.3"></script>
+    <script defer src="/assets/gestures.js?v=4.4.3"></script>
+    <script defer src="/assets/library.js?v=4.4.3"></script>
 </head>
 <body>
     <div class="app-shell" data-view="home">
@@ -132,9 +132,18 @@
                                     <span class="jam-code-copy-label">Copy</span>
                                 </button>
                                 <span id="jam-role-badge" class="jam-chip">Guest</span>
+                                <label id="jam-host-controls" class="jam-header-control hidden" for="control-mode-select">
+                                    <span class="visually-hidden">Who can control</span>
+                                    <select id="control-mode-select" aria-label="Who can control playback">
+                                        <option value="collaborative">Everyone</option>
+                                        <option value="host_only">Host only</option>
+                                    </select>
+                                </label>
                                 <span id="participant-count" class="visually-hidden">0</span>
                                 <button type="button" id="transfer-host-btn" class="text-btn hidden">Transfer</button>
+                                <input type="text" id="jam-link-input" class="visually-hidden" aria-hidden="true" tabindex="-1" readonly>
                             </div>
+                            <p id="jam-guest-info" class="hidden muted jam-guest-note"></p>
                         </div>
                     </div>
 
@@ -169,31 +178,6 @@
                         </div>
 
                         <div id="participants-container" class="hidden" hidden aria-hidden="true"></div>
-
-                        <details id="jam-share-block" class="jam-block jam-share-details">
-                            <summary class="jam-share-summary">
-                                <span class="jam-share-summary-left">
-                                    <strong>Invite &amp; settings</strong>
-                                </span>
-                                <span class="jam-share-summary-right">
-                                    <span class="jam-expand-hint"></span>
-                                </span>
-                            </summary>
-                            <div class="jam-share-body">
-                                <div class="field-row jam-invite-row">
-                                    <input type="text" id="jam-link-input" aria-label="Invitation link" readonly>
-                                    <button type="button" id="jam-copy-link" class="action-btn btn-secondary">Copy</button>
-                                </div>
-                                <div id="jam-host-controls" class="jam-control hidden">
-                                    <label class="jam-label" for="control-mode-select">Who can control</label>
-                                    <select id="control-mode-select" aria-label="Playback control mode">
-                                        <option value="collaborative">Everyone</option>
-                                        <option value="host_only">Host only</option>
-                                    </select>
-                                </div>
-                                <p id="jam-guest-info" class="hidden muted jam-guest-note"></p>
-                            </div>
-                        </details>
 
                         <details id="chat-section" class="jam-block jam-chat-details hidden">
                             <summary class="jam-share-summary">
@@ -240,7 +224,7 @@
         <section id="tab-player" class="player-panel" aria-labelledby="now-playing-title" hidden>
             <button type="button" class="player-close" id="player-close" aria-label="Close player"><i class="fa-chevron"></i></button>
             <div class="now-playing">
-                <div id="youtube-player-wrap" hidden><div id="youtube-player"></div></div>
+                <div id="youtube-player-wrap" aria-hidden="true"><div id="youtube-player"></div></div>
                 <div class="album-wrap"><img id="album-art" alt="" hidden></div>
                 <div class="track-meta">
                     <h2 id="now-playing-title" class="visually-hidden">Now playing</h2>
