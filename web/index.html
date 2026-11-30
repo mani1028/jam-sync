@@ -11,11 +11,13 @@
     <link rel="dns-prefetch" href="https://creatornode.audius.co">
     <link rel="dns-prefetch" href="https://archive.org">
     <link rel="preconnect" href="https://api.audius.co" crossorigin>
-    <link rel="stylesheet" href="/assets/player.css?v=4.3.2">
-    <script defer src="/assets/sync.js?v=4.3.2"></script>
-    <script defer src="/assets/storage_cache.js?v=4.3.2"></script>
-    <script defer src="/assets/player.js?v=4.3.2"></script>
-    <script defer src="/assets/library.js?v=4.3.2"></script>
+    <link rel="stylesheet" href="/assets/player.css?v=4.4.1">
+    <script defer src="/assets/sync.js?v=4.4.1"></script>
+    <script defer src="/assets/storage_cache.js?v=4.4.1"></script>
+    <script defer src="/assets/player.js?v=4.4.1"></script>
+    <script defer src="/assets/playlists_api.js?v=4.4.1"></script>
+    <script defer src="/assets/gestures.js?v=4.4.1"></script>
+    <script defer src="/assets/library.js?v=4.4.1"></script>
 </head>
 <body>
     <div class="app-shell" data-view="home">
@@ -117,11 +119,23 @@
                 <div class="jam-card">
                     <div class="jam-header">
                         <div class="jam-header-text">
-                            <h2 id="jam-status-text">Not in a room</h2>
+                            <div class="jam-header-top">
+                                <h2 id="jam-status-text">Not in a room</h2>
+                                <button type="button" id="jam-toggle" class="action-btn btn-primary jam-toggle-btn">Start</button>
+                            </div>
                             <p id="jam-sync-quality" class="muted jam-sync-line">Create or join a room</p>
                             <div id="jam-sync-meta" class="jam-meta-chips" hidden></div>
+                            <div id="jam-room-meta" class="jam-room-meta hidden" hidden>
+                                <div id="participants-list" class="participant-row jam-header-listeners" aria-label="Listeners"></div>
+                                <button type="button" id="jam-header-copy" class="jam-code-chip" title="Copy invite link">
+                                    <span id="jam-code-display">—</span>
+                                    <span class="jam-code-copy-label">Copy</span>
+                                </button>
+                                <span id="jam-role-badge" class="jam-chip">Guest</span>
+                                <span id="participant-count" class="visually-hidden">0</span>
+                                <button type="button" id="transfer-host-btn" class="text-btn hidden">Transfer</button>
+                            </div>
                         </div>
-                        <button type="button" id="jam-toggle" class="action-btn btn-primary jam-toggle-btn">Start</button>
                     </div>
 
                     <div id="reconnect-container" class="jam-block hidden">
@@ -154,23 +168,14 @@
                             <ul id="jam-queue-list" class="queue-list jam-queue-list" aria-label="Jam playlist"></ul>
                         </div>
 
-                        <div id="participants-container" class="jam-block jam-listeners hidden">
-                            <div class="jam-block-title">
-                                <h3>Listeners</h3>
-                                <span id="participant-count" class="badge">0</span>
-                            </div>
-                            <div id="participants-list" class="participant-row"></div>
-                            <button type="button" id="transfer-host-btn" class="text-btn hidden">Transfer host</button>
-                        </div>
+                        <div id="participants-container" class="hidden" hidden aria-hidden="true"></div>
 
                         <details id="jam-share-block" class="jam-block jam-share-details">
                             <summary class="jam-share-summary">
                                 <span class="jam-share-summary-left">
-                                    <strong>Invite</strong>
-                                    <span class="muted" id="jam-code-display">—</span>
+                                    <strong>Invite &amp; settings</strong>
                                 </span>
                                 <span class="jam-share-summary-right">
-                                    <span id="jam-role-badge" class="jam-chip">Guest</span>
                                     <span class="jam-expand-hint"></span>
                                 </span>
                             </summary>
@@ -217,6 +222,9 @@
                     <button type="button" id="create-playlist-btn" class="action-btn btn-secondary">New playlist</button>
                     <button type="button" id="import-playlists-btn" class="action-btn btn-primary">Import YouTube</button>
                     <button type="button" id="save-queue-playlist-btn" class="text-btn">Save queue</button>
+                    <button type="button" id="export-playlists-btn" class="text-btn">Export</button>
+                    <button type="button" id="import-playlists-json-btn" class="text-btn">Import JSON</button>
+                    <input type="file" id="import-playlists-json-input" accept="application/json,.json" hidden>
                 </div>
 
                 <div id="saved-playlists-panel" class="saved-playlists" hidden>

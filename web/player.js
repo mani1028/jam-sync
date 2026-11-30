@@ -997,6 +997,7 @@ function preloadPlaylistBackground(options = {}) {
 
 function switchTab(tabName) {
     if (!tabName) return;
+    // Expose for gestures.js / future modules.
     if (activeView === tabName && tabName !== 'player') return;
     if (tabName === 'player' && activeView !== 'player') previousView = activeView;
     if (tabName !== 'player' && activeView === 'player' && !previousView) previousView = 'home';
@@ -1163,12 +1164,27 @@ localAudio.addEventListener('playing', () => {
 });
 localAudio.addEventListener('pause', () => { if (localSource && localAudio.paused) setPlaying(false); });
 localAudio.addEventListener('loadedmetadata', updateProgressBar);
-localAudio.addEventListener('error', () => {
-    if (localSource && isStreamTrack(audioPlayer.currentSong)) {
-        setPlaying(false);
-        showLoadingIndicator(false);
-        setPlaybackStatus('This stream is unavailable. Choose another track.');
+const streamRefreshAttempts = new Set();
+localAudio.addEventListener('error', async () => {
+    const song = audioPlayer.currentSong;
+    if (!localSource || !isStreamTrack(song)) return;
+    const pos = localAudio.currentTime || 0;
+    if (!streamRefreshAttempts.has(song.id)) {
+        streamRefreshAttempts.add(song.id);
+        setPlaybackStatus('Refreshing stream…');
+        streamUrlCache.delete(song.id);
+        try {
+            song.audio_url = null;
+            const fresh = await resolveStreamUrl(song);
+            if (fresh) {
+                loadTrack({ ...song, audio_url: fresh }, pos, true);
+                return;
+            }
+        } catch { /* fall through */ }
     }
+    setPlaying(false);
+    showLoadingIndicator(false);
+    setPlaybackStatus('This stream is unavailable. Choose another track.');
 });
 localAudio.addEventListener('ended', () => {
     if (!localSource) return;
@@ -1215,6 +1231,39 @@ function loadYouTubeVideo(song, seekTime = 0, autoPlay = true) {
     return normalized;
 }
 
+function titleKey(title) {
+    return String(title || '').toLowerCase().replace(/[^a-z0-9\u0c00-\u0c7f]+/gi, ' ').trim();
+}
+
+/** In a jam, prefer Audius/Jamendo/Archive over YouTube when a close match exists. */
+async function preferFreeStreamIfAvailable(song) {
+    const normalized = normalizeSong(song);
+    if (!jamId || isStreamTrack(normalized)) return normalized;
+    const key = titleKey(normalized.title);
+    if (!key || key.length < 4) return normalized;
+    const queued = currentPlaylist.find((s) => isStreamTrack(s) && titleKey(s.title) === key);
+    if (queued) return normalizeSong(queued);
+    try {
+        const seed = String(normalized.title || '').split(/[-–(|]/)[0].trim().slice(0, 80);
+        if (!seed) return normalized;
+        const free = await Promise.race([
+            searchFreeCatalog(seed),
+            new Promise((resolve) => setTimeout(() => resolve([]), 900)),
+        ]);
+        const match = (free || []).find((item) => {
+            const candidate = normalizeSong(item);
+            return isStreamTrack(candidate) && (
+                titleKey(candidate.title) === key || titleMatchesQuery(candidate, normalized.title)
+            );
+        });
+        if (match) {
+            showToast('Using free stream for tighter jam sync');
+            return normalizeSong(match);
+        }
+    } catch { /* keep YouTube */ }
+    return normalized;
+}
+
 async function playSong(song, seekTime = 0) {
     if (!song) return;
 
@@ -1222,6 +1271,7 @@ async function playSong(song, seekTime = 0) {
         // Stay on the current page so browse → play flow isn’t interrupted.
         autoplayBlocked = false;
         showLoadingIndicator(true);
+        song = await preferFreeStreamIfAvailable(song);
         // Prefer a resolved CDN URL if background preload already fetched it.
         if (isStreamTrack(song)) {
             try { await Promise.race([resolveStreamUrl(song), new Promise((r) => setTimeout(r, 180))]); } catch { /* play anyway */ }
@@ -1418,6 +1468,7 @@ function addChatMessage(sender, message, timestamp, isHostFlag) {
 }
 
 function updateParticipantsDisplay(host, guests, participants, hostId) {
+    if (!participantsList) return;
     participantsList.innerHTML = '';
     let list = participants;
     if (!list) {
@@ -1430,7 +1481,9 @@ function updateParticipantsDisplay(host, guests, participants, hostId) {
         const chip = document.createElement('span');
         const isRoomHost = p.role === 'host' || p.id === hostId;
         chip.className = 'participant-chip' + (isRoomHost ? ' host' : '');
-        chip.textContent = p.name + (isRoomHost ? ' · Host' : '');
+        // Compact: name only; host gets a star so we never show "Host · Host".
+        chip.textContent = isRoomHost ? `★ ${p.name}` : p.name;
+        chip.title = isRoomHost ? `${p.name} (host)` : p.name;
         participantsList.appendChild(chip);
     }
 }
@@ -1556,7 +1609,11 @@ async function startJamSession() {
 function setJamRoomVisible(inRoom) {
     document.getElementById('jam-room-panel')?.classList.toggle('hidden', !inRoom);
     document.getElementById('jam-join-panel')?.classList.toggle('hidden', inRoom);
-    participantsContainer?.classList.toggle('hidden', !inRoom);
+    const roomMeta = document.getElementById('jam-room-meta');
+    roomMeta?.classList.toggle('hidden', !inRoom);
+    if (roomMeta) roomMeta.hidden = !inRoom;
+    participantsContainer?.classList.add('hidden');
+    if (participantsContainer) participantsContainer.hidden = true;
     chatSection?.classList.toggle('hidden', !inRoom);
     updateHomeJamBanner(inRoom);
 }
@@ -1693,8 +1750,8 @@ function connectWebSocket() {
         jamToggle.textContent = 'Leave';
         jamToggle.disabled = false;
         updateRoomRole();
-        participantsContainer.classList.remove('hidden');
         chatSection.classList.remove('hidden');
+        setJamRoomVisible(true);
         const inviteQs = inviteToken ? `&t=${encodeURIComponent(inviteToken)}` : '';
         jamLinkInput.value = `${window.location.origin}/?jam=${jamId}${inviteQs}`;
         updateSyncStatus(true);
@@ -2257,7 +2314,11 @@ function renderSavedPlaylists() {
         meta.className = 'saved-playlist-meta track-hit';
         meta.innerHTML = '<strong></strong><small></small>';
         meta.querySelector('strong').textContent = pl.name;
-        meta.querySelector('small').textContent = `${(pl.tracks || []).length} tracks · ${pl.source || 'manual'}`;
+        const streamCount = (pl.tracks || []).filter((t) => isStreamTrack(t)).length;
+        const cacheNote = streamCount
+            ? ` · ${streamCount} cached streams`
+            : (pl.source === 'youtube' ? ' · YouTube' : '');
+        meta.querySelector('small').textContent = `${(pl.tracks || []).length} tracks · ${pl.source || 'manual'}${cacheNote}`;
         meta.addEventListener('click', () => { playNamedPlaylist(pl); });
         const actions = document.createElement('div');
         actions.className = 'saved-playlist-actions';
@@ -2659,120 +2720,130 @@ function mergeSearchResults(youtubeResults, freeResults, query) {
     return out.slice(0, 16);
 }
 
+function renderSearchResultRows(results, { importing = false, pendingSave = null } = {}) {
+    unifiedSearchResults.replaceChildren();
+    if (!results.length) {
+        unifiedSearchResults.innerHTML = '<p class="empty-state">No tracks found. Try another search or paste a link.</p>';
+        return;
+    }
+    if (importing) {
+        const actions = document.createElement('div');
+        actions.className = 'playlist-tools';
+        const addAll = document.createElement('button');
+        addAll.type = 'button';
+        addAll.className = 'action-btn btn-primary';
+        addAll.textContent = `Add ${results.length} to queue`;
+        addAll.addEventListener('click', () => {
+            const added = addSongsToPlaylist(results);
+            if (added) showToast(jamId ? `Added ${added} tracks to the jam playlist` : `Added ${added} tracks to the queue.`);
+            else showToast(jamId ? 'These tracks are already in the jam playlist.' : 'These tracks are already in the queue.');
+            switchTab('playlist');
+        });
+        actions.append(addAll);
+        if (pendingSave?.results?.length) {
+            const saveBtn = document.createElement('button');
+            saveBtn.type = 'button';
+            saveBtn.className = 'action-btn btn-secondary';
+            saveBtn.textContent = 'Save playlist';
+            saveBtn.addEventListener('click', () => {
+                saveNamedPlaylist(pendingSave.title || 'Imported playlist', pendingSave.results, {
+                    source: pendingSave.source || 'youtube',
+                    externalId: pendingSave.id,
+                });
+                showToast('Playlist saved');
+                renderSavedPlaylists();
+                switchTab('playlist');
+            });
+            actions.append(saveBtn);
+        }
+        unifiedSearchResults.append(actions);
+    }
+    for (const item of results) {
+        const song = normalizeSong(item);
+        const row = document.createElement('div');
+        row.className = 'playlist-item';
+        const add = trackAction('fa-plus', 'Add ' + song.title + ' to queue', () => {
+            addSongToPlaylist(song);
+            add.disabled = true;
+            add.firstElementChild.className = 'fa-check';
+            add.setAttribute('aria-label', 'In queue');
+        });
+        if (currentPlaylist.some(existing => existing.id === song.id)) {
+            add.disabled = true;
+            add.firstElementChild.className = 'fa-check';
+            add.setAttribute('aria-label', 'In queue');
+        }
+        const playBtn = trackButton(song, () => {
+            addSongToPlaylist(song);
+            playSong(song);
+        });
+        const metaSmall = playBtn.querySelector('small');
+        if (metaSmall) {
+            const artist = song.artist || sourceLabel(song);
+            metaSmall.textContent = `${artist} · ${sourceLabel(song)}`;
+        }
+        row.append(playBtn, add);
+        unifiedSearchResults.append(row);
+    }
+}
+
 async function performUnifiedSearch() {
     const query = unifiedSearchInput.value.trim();
     if (!query) return;
     const request = ++searchRequest;
-    unifiedSearchResults.innerHTML = '<p class="empty-state">Searching YouTube, Audius, Jamendo &amp; Archive…</p>';
+    unifiedSearchResults.innerHTML = '<p class="empty-state">Searching…</p>';
     try {
         const link = /^https?:[/][/]/i.test(query) ? new URL(query) : null;
         const vid = extractYouTubeVideoId(query);
         const importing = link && (!vid || link.searchParams.has('list'));
         if (!link && !vid && query.length > 240) throw new Error('Enter a song name under 241 characters.');
         let results = [];
+        let pendingSave = null;
         if (importing) {
             const payload = await fetchJson('/music/playlist?link=' + encodeURIComponent(query), {
                 retries: 1,
                 timeoutMs: 18000,
             });
             results = (payload.results || []).map((item) => normalizeSong(item));
-            if (results.length && payload.title) {
-                const saveBtn = document.createElement('button');
-                saveBtn.type = 'button';
-                saveBtn.className = 'action-btn btn-secondary';
-                saveBtn.textContent = 'Save as “' + String(payload.title).slice(0, 28) + '”';
-                saveBtn.addEventListener('click', () => {
-                    saveNamedPlaylist(payload.title, results, { source: payload.source || 'youtube', externalId: payload.id });
-                    showToast('Playlist saved');
-                    renderSavedPlaylists();
-                });
-                // Appended after results container is cleared below — stash for later.
-                unifiedSearchResults.dataset.pendingSaveTitle = payload.title || '';
-                unifiedSearchResults._pendingSave = { title: payload.title, results, source: payload.source, id: payload.id };
+            if (results.length) {
+                pendingSave = {
+                    title: payload.title || 'Imported playlist',
+                    results,
+                    source: payload.source || 'youtube',
+                    id: payload.id,
+                };
             }
         } else if (vid) {
             results = [normalizeSong(await getLinkedTrack(vid))];
         } else {
-            const settled = await Promise.allSettled([
-                searchYouTube(query),
-                searchFreeCatalog(query),
-            ]);
+            // Progressive: paint YouTube as soon as it returns, then merge free streams.
+            let youtubeResults = [];
+            let freeResults = [];
+            const ytPromise = searchYouTube(query).then((rows) => {
+                youtubeResults = rows || [];
+                if (request !== searchRequest) return;
+                results = mergeSearchResults(youtubeResults, freeResults, query);
+                rememberSearch(query);
+                renderSearchResultRows(results);
+                const note = document.createElement('p');
+                note.className = 'muted search-progress';
+                note.textContent = 'Checking free streams…';
+                unifiedSearchResults.prepend(note);
+            });
+            const freePromise = searchFreeCatalog(query).then((rows) => {
+                freeResults = rows || [];
+            });
+            const settled = await Promise.allSettled([ytPromise, freePromise]);
             if (request !== searchRequest) return;
-            const youtubeResults = settled[0].status === 'fulfilled' ? settled[0].value : [];
-            const freeResults = settled[1].status === 'fulfilled' ? settled[1].value : [];
             if (settled[0].status === 'rejected' && settled[1].status === 'rejected') {
                 throw settled[0].reason || settled[1].reason || new Error('Search failed');
             }
+            if (settled[0].status === 'rejected') youtubeResults = [];
             results = mergeSearchResults(youtubeResults, freeResults, query);
         }
         if (request !== searchRequest) return;
         rememberSearch(query);
-        unifiedSearchResults.replaceChildren();
-        if (!results.length) {
-            unifiedSearchResults.innerHTML = '<p class="empty-state">No tracks found. Try another search or paste a link.</p>';
-            return;
-        }
-        if (importing && results.length) {
-            const actions = document.createElement('div');
-            actions.className = 'playlist-tools';
-            const addAll = document.createElement('button');
-            addAll.type = 'button';
-            addAll.className = 'action-btn btn-primary';
-            addAll.textContent = `Add ${results.length} to queue`;
-            addAll.addEventListener('click', () => {
-                const added = addSongsToPlaylist(results);
-                if (added) showToast(jamId ? `Added ${added} tracks to the jam playlist` : `Added ${added} tracks to the queue.`);
-                else showToast(jamId ? 'These tracks are already in the jam playlist.' : 'These tracks are already in the queue.');
-                switchTab('playlist');
-            });
-            actions.append(addAll);
-            const pending = unifiedSearchResults._pendingSave;
-            if (pending?.results?.length) {
-                const saveBtn = document.createElement('button');
-                saveBtn.type = 'button';
-                saveBtn.className = 'action-btn btn-secondary';
-                saveBtn.textContent = 'Save playlist';
-                saveBtn.addEventListener('click', () => {
-                    saveNamedPlaylist(pending.title || 'Imported playlist', pending.results, {
-                        source: pending.source || 'youtube',
-                        externalId: pending.id,
-                    });
-                    showToast('Playlist saved');
-                    renderSavedPlaylists();
-                    switchTab('playlist');
-                });
-                actions.append(saveBtn);
-            }
-            unifiedSearchResults.append(actions);
-            unifiedSearchResults._pendingSave = null;
-        }
-        for (const item of results) {
-            const song = normalizeSong(item);
-            const row = document.createElement('div');
-            row.className = 'playlist-item';
-            const add = trackAction('fa-plus', 'Add ' + song.title + ' to queue', () => {
-                addSongToPlaylist(song);
-                add.disabled = true;
-                add.firstElementChild.className = 'fa-check';
-                add.setAttribute('aria-label', 'In queue');
-            });
-            if (currentPlaylist.some(existing => existing.id === song.id)) {
-                add.disabled = true;
-                add.firstElementChild.className = 'fa-check';
-                add.setAttribute('aria-label', 'In queue');
-            }
-            const playBtn = trackButton(song, () => {
-                addSongToPlaylist(song);
-                playSong(song);
-            });
-            const metaSmall = playBtn.querySelector('small');
-            if (metaSmall) {
-                const artist = song.artist || sourceLabel(song);
-                metaSmall.textContent = `${artist} · ${sourceLabel(song)}`;
-            }
-            row.append(playBtn, add);
-            unifiedSearchResults.append(row);
-        }
+        renderSearchResultRows(results, { importing, pendingSave });
     } catch (error) {
         if (request !== searchRequest) return;
         const message = document.createElement('p');
@@ -2901,6 +2972,50 @@ document.getElementById('save-queue-playlist-btn')?.addEventListener('click', ()
     saveNamedPlaylist(name, currentPlaylist, { source: 'manual' });
     renderSavedPlaylists();
     showToast('Queue saved as playlist');
+});
+document.getElementById('export-playlists-btn')?.addEventListener('click', () => {
+    const playlists = loadNamedPlaylists();
+    if (!playlists.length) {
+        showToast('No playlists to export');
+        return;
+    }
+    const blob = new Blob([JSON.stringify({ version: 1, exportedAt: new Date().toISOString(), playlists }, null, 2)], {
+        type: 'application/json',
+    });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `jamsync-playlists-${new Date().toISOString().slice(0, 10)}.json`;
+    a.click();
+    URL.revokeObjectURL(url);
+    showToast('Playlists exported');
+});
+document.getElementById('import-playlists-json-btn')?.addEventListener('click', () => {
+    document.getElementById('import-playlists-json-input')?.click();
+});
+document.getElementById('import-playlists-json-input')?.addEventListener('change', async (e) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    try {
+        const data = JSON.parse(await file.text());
+        const incoming = Array.isArray(data) ? data : data.playlists;
+        if (!Array.isArray(incoming) || !incoming.length) throw new Error('No playlists in file');
+        let saved = 0;
+        for (const pl of incoming.slice(0, 40)) {
+            const tracks = pl.tracks || [];
+            if (!pl.name && !tracks.length) continue;
+            saveNamedPlaylist(pl.name || 'Imported', tracks, {
+                source: pl.source || 'manual',
+                externalId: pl.externalId || null,
+            });
+            saved += 1;
+        }
+        renderSavedPlaylists();
+        showToast(saved ? `Imported ${saved} playlists` : 'Nothing to import');
+    } catch (err) {
+        showToast(err.message || 'Invalid playlist file');
+    }
 });
 jamJoinCode?.addEventListener('click', async () => {
     const code = (jamCodeInput?.value || '').trim().toUpperCase();
@@ -3083,15 +3198,22 @@ sendChatButton?.addEventListener('click', () => {
 
 chatInput?.addEventListener('keypress', (e) => { if (e.key === 'Enter') sendChatButton.click(); });
 
-jamCopyLink?.addEventListener('click', async () => {
+async function copyJamInviteLink() {
+    const link = jamLinkInput?.value || '';
+    if (!link) {
+        showToast('Invite link not ready yet');
+        return;
+    }
     try {
-        await navigator.clipboard.writeText(jamLinkInput.value);
+        await navigator.clipboard.writeText(link);
         showToast('Invite link copied');
     } catch {
-        jamLinkInput.select();
+        jamLinkInput?.select();
         showToast('Select and copy the invite link.');
     }
-});
+}
+jamCopyLink?.addEventListener('click', copyJamInviteLink);
+document.getElementById('jam-header-copy')?.addEventListener('click', copyJamInviteLink);
 cancelReconnectButton?.addEventListener('click', cancelReconnect);
 jamToggle?.addEventListener('click', () => jamId ? endJamSession() : openJamSetup());
 for (const button of document.querySelectorAll('.nav-btn, [data-open-tab]')) {
@@ -3173,6 +3295,7 @@ repeatMode = ['off', 'all', 'one'].includes(loadPreference('jamsync-repeat'))
 syncTransportUi();
 wireModeChipsOnce();
 hydratePlaylistsFromCache();
+window.switchTab = switchTab;
 const params = new URLSearchParams(window.location.search);
 const jamParam = params.get('jam');
 inviteToken = params.get('t');

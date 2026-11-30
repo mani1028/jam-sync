@@ -19,7 +19,13 @@ checks = [
     ("media session", "mediaSession" in js),
     ("storage cache module", "JamSyncStorage" in storage and "evictLru" in storage and "putPlaylist" in storage),
     ("honest youtube label", "YouTube best-effort" in js),
+    ("prefer free streams in jam", "preferFreeStreamIfAvailable" in js),
+    ("progressive search", "Checking free streams" in js or "search-progress" in js),
 ]
+
+html_extra = (ROOT / "web" / "index.html").read_text(encoding="utf-8")
+checks.append(("gesture + playlist modules", "gestures.js" in html_extra and "playlists_api.js" in html_extra))
+checks.append(("playlist export/import", "export-playlists-btn" in html_extra and "import-playlists-json" in html_extra))
 
 failed = [name for name, ok in checks if not ok]
 if failed:

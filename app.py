@@ -92,13 +92,14 @@ async def serve_ads():
 # ----------------------------
 # Config / State
 # ----------------------------
-APP_VERSION = "4.1.0"
+APP_VERSION = "4.2.0"
 _api_cache: Dict[str, tuple] = {}  # key -> (expires_at, payload)
-CACHE_TTL_SEC = 600
-CACHE_MAX_ENTRIES = 256
+CACHE_TTL_SEC = 900
+PLAYLIST_CACHE_TTL_SEC = 1800
+CACHE_MAX_ENTRIES = 320
 SEARCH_TIMEOUT_SEC = 10.0
 YOUTUBE_DATA_API_KEY = os.getenv("YOUTUBE_DATA_API_KEY", "").strip()
-_ytdl_executor = concurrent.futures.ThreadPoolExecutor(max_workers=3, thread_name_prefix="ytdl")
+_ytdl_executor = concurrent.futures.ThreadPoolExecutor(max_workers=5, thread_name_prefix="ytdl")
 
 # Improved YouTube DL options for better audio stability
 def _node_runtime_path() -> Optional[str]:
@@ -182,10 +183,11 @@ def cache_get(key: str):
         return None
     return payload
 
-def cache_set(key: str, payload: dict):
+def cache_set(key: str, payload: dict, ttl_sec: Optional[float] = None):
     if key not in _api_cache and len(_api_cache) >= CACHE_MAX_ENTRIES:
         _api_cache.pop(next(iter(_api_cache)))
-    _api_cache[key] = (time.time() + CACHE_TTL_SEC, payload)
+    ttl = CACHE_TTL_SEC if ttl_sec is None else float(ttl_sec)
+    _api_cache[key] = (time.time() + ttl, payload)
 
 YDL_OPTS = _base_ydl_opts(flat=True)
 
@@ -675,7 +677,7 @@ async def music_playlist(link: str = Query(..., min_length=1, max_length=1000)):
     except Exception as exc:
         logger.warning("Playlist fetch failed (%s)", type(exc).__name__)
         raise HTTPException(502, "Could not read that playlist. Try again shortly.") from exc
-    cache_set(key, bundle)
+    cache_set(key, bundle, ttl_sec=PLAYLIST_CACHE_TTL_SEC)
     return bundle
 
 
@@ -710,7 +712,7 @@ async def music_playlists_import(payload: dict):
                 loop.run_in_executor(_ytdl_executor, fetch_playlist_bundle, source, identifier),
                 timeout=16,
             )
-            cache_set(key, bundle)
+            cache_set(key, bundle, ttl_sec=PLAYLIST_CACHE_TTL_SEC)
             return {**bundle, "link": link, "error": None}
         except Exception as exc:
             logger.warning("Playlist import failed for %s (%s)", source, type(exc).__name__)
